@@ -26,7 +26,7 @@ impl TxtView {
     /// order they were added. The same canvas also answers mouse presses, so
     /// the scrollbar behaves like the piece it is instead of being bolted on.
     pub(super) fn draw(&mut self, stdout: &mut impl io::Write) -> io::Result<()> {
-        self.draw_at(stdout, Self::query_size())
+        self.draw_at(stdout, self.cell_size)
     }
 
     /// Draw a frame against a caller-reported terminal size, used by the
