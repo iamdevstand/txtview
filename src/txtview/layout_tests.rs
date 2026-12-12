@@ -523,17 +523,18 @@ fn row_layout_chains_rows_for_every_source_line() {
     ];
     for (input, width) in fixtures {
         let v = viewer(input, width);
-        let mut first = 0;
+        let mut first: usize = 0;
         for entry in &v.row_layout {
             assert_eq!(
-                entry.first_row, first,
+                usize::try_from(entry.first_row).unwrap(),
+                first,
                 "rows must chain end to end for {input:?}"
             );
             assert!(
                 entry.rows >= 1,
                 "each source line yields at least one row for {input:?}"
             );
-            first += entry.rows;
+            first += usize::try_from(entry.rows).unwrap();
         }
         assert_eq!(
             first,

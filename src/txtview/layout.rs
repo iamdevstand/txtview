@@ -25,10 +25,14 @@ pub(super) struct LayoutGeometry {
 /// chunk starts at and how many wrapped rows it produces. The whole document
 /// is carried as this (offset, count) index instead of the wrapped strings,
 /// so the viewer can skip every row that is not on screen.
+///
+/// `u32` keeps the index at 8 bytes per source line (half of two `usize`s on
+/// 64-bit). Display-row counts above `u32::MAX` are saturated, which is far
+/// beyond any document the viewer can hold in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LineLayout {
-    pub(super) first_row: usize,
-    pub(super) rows: usize,
+    pub(super) first_row: u32,
+    pub(super) rows: u32,
 }
 
 impl TxtView {
@@ -125,7 +129,7 @@ impl TxtView {
     /// blank row, exactly as the pre-index display did.
     fn build_row_layout(&self, geometry: LayoutGeometry) -> Vec<LineLayout> {
         let mut layout = Vec::with_capacity(self.line_count());
-        let mut first_row = 0;
+        let mut first_row: u32 = 0;
         for i in 0..self.line_count() {
             #[cfg(test)]
             {
@@ -137,8 +141,9 @@ impl TxtView {
             } else {
                 wrap_line_ansi_count(line, geometry.avail, geometry.prefix_width)
             };
+            let rows = u32::try_from(rows).unwrap_or(u32::MAX);
             layout.push(LineLayout { first_row, rows });
-            first_row += rows;
+            first_row = first_row.saturating_add(rows);
         }
         layout
     }
@@ -146,9 +151,11 @@ impl TxtView {
     /// The number of wrapped rows in the current layout: the whole document,
     /// not just the visible window.
     pub(super) fn display_len(&self) -> usize {
-        self.row_layout
-            .last()
-            .map_or(0, |entry| entry.first_row + entry.rows)
+        self.row_layout.last().map_or(0, |entry| {
+            usize::try_from(entry.first_row)
+                .unwrap_or(usize::MAX)
+                .saturating_add(usize::try_from(entry.rows).unwrap_or(usize::MAX))
+        })
     }
 
     /// Materialize one display row: scan only the source line the row falls
@@ -163,12 +170,13 @@ impl TxtView {
             super::test_metrics::bump_materialized();
         }
         let geometry = self.display_geometry?;
+        let row = u32::try_from(row).ok()?;
         let index = self
             .row_layout
             .partition_point(|entry| entry.first_row <= row);
         let entry = self.row_layout.get(index.wrapping_sub(1))?;
-        let chunk_index = row - entry.first_row;
-        if chunk_index >= entry.rows {
+        let chunk_index = row.checked_sub(entry.first_row)? as usize;
+        if chunk_index >= usize::try_from(entry.rows).unwrap_or(usize::MAX) {
             return None;
         }
         let line_index = index - 1;
