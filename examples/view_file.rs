@@ -29,6 +29,9 @@ fn main() -> std::io::Result<()> {
 /// UTF-32 marks are told apart, so no guessing is needed there. Only a
 /// BOM-less file with NUL bytes hints at UTF-16 and the endianness falls
 /// out of where the first NUL sits. Malformed input is an error.
+///
+/// BOM-less NUL detection is a heuristic: a non-UTF-16 file whose second
+/// byte is `0x00` can be guessed as UTF-16 BE and decoded as garbage.
 fn decode(bytes: &[u8]) -> Result<String, String> {
     match bytes {
         [0xEF, 0xBB, 0xBF, rest @ ..] => utf8(rest),
