@@ -637,3 +637,47 @@ fn the_help_bar_wraps_once_per_drawn_frame_and_not_for_a_press() {
         "a drawn frame builds the help rows exactly once"
     );
 }
+
+#[test]
+fn plain_lines_are_classified_and_counted_by_division() {
+    // Printable ASCII is one column per byte, so the wrapped row count is
+    // exactly ceil(len / avail), the same value the measured scan produces.
+    let empty = viewer("", 80);
+    assert_eq!(empty.line_count(), 0);
+    assert_eq!(empty.display_len(), 0);
+    for len in [1usize, 79, 80, 81, 400] {
+        let plain = "x".repeat(len);
+        let v = viewer(&plain, 80);
+        let expected = len.div_ceil(80).max(1);
+        assert!(v.plain_lines[0], "len {len} must classify as plain");
+        assert_eq!(v.display_len(), expected, "len {len} rows");
+        assert_eq!(
+            expected,
+            crate::text::wrap_line_ansi_count(&plain, 80, 0),
+            "len {len} division must equal the measured scan"
+        );
+    }
+}
+
+#[test]
+fn complex_lines_keep_the_measured_path() {
+    for line in ["a\tb", "a\x1bb", "a中b", "a\rb", "e\u{301}x"] {
+        let v = viewer(line, 10);
+        assert!(!v.plain_lines[0], "{line:?} must classify as complex");
+        assert_eq!(
+            v.display_len(),
+            crate::text::wrap_line_ansi_count(line, 10, 0),
+            "{line:?} must keep the measured row count"
+        );
+    }
+}
+
+#[test]
+fn crlf_terminator_does_not_mark_a_line_complex() {
+    let v = viewer("abc\r\ndef", 10);
+    assert_eq!(v.plain_lines.len(), v.line_count());
+    assert!(
+        v.plain_lines[0] && v.plain_lines[1],
+        "the stripped CRLF terminator must not make either line complex"
+    );
+}

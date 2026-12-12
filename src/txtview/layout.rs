@@ -123,12 +123,15 @@ impl TxtView {
     }
 
     /// Index each source line's wrapped display rows as (first row, row count)
-    /// pairs, measuring the wrap with [`wrap_line_ansi_count`] instead of
-    /// building any row strings. The running `first_row` total chained end to
-    /// end *is* the display length, and empty lines still account for one
-    /// blank row, exactly as the pre-index display did.
-    fn build_row_layout(&self, geometry: LayoutGeometry) -> Vec<LineLayout> {
-        let mut layout = Vec::with_capacity(self.line_count());
+    /// pairs into `layout`, reusing its allocation. A plain printable-ASCII
+    /// line is counted by division (one column per byte); every other line is
+    /// measured with [`wrap_line_ansi_count`] instead of building any row
+    /// strings. The running `first_row` total chained end to end *is* the
+    /// display length, and empty lines still account for one blank row,
+    /// exactly as the pre-index display did.
+    fn build_row_layout(&self, geometry: LayoutGeometry, layout: &mut Vec<LineLayout>) {
+        layout.clear();
+        layout.reserve(self.line_count());
         let mut first_row: u32 = 0;
         for i in 0..self.line_count() {
             #[cfg(test)]
@@ -138,6 +141,8 @@ impl TxtView {
             let line = self.line(i);
             let rows = if line.is_empty() {
                 1
+            } else if self.plain_lines[i] {
+                line.len().div_ceil(geometry.avail)
             } else {
                 wrap_line_ansi_count(line, geometry.avail, geometry.prefix_width)
             };
@@ -145,7 +150,6 @@ impl TxtView {
             layout.push(LineLayout { first_row, rows });
             first_row = first_row.saturating_add(rows);
         }
-        layout
     }
 
     /// The number of wrapped rows in the current layout: the whole document,
@@ -225,9 +229,12 @@ impl TxtView {
         }
     }
 
-    /// Lay out the row-count index from a geometry.
+    /// Lay out the row-count index from a geometry, reusing the previous
+    /// `row_layout` allocation so a resize does not reallocate it.
     fn wrap_once(&mut self, geometry: LayoutGeometry) {
-        self.row_layout = self.build_row_layout(geometry);
+        let mut layout = std::mem::take(&mut self.row_layout);
+        self.build_row_layout(geometry, &mut layout);
+        self.row_layout = layout;
     }
 
     fn line_prefix(&self, line_index: usize, chunk_index: usize) -> String {

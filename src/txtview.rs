@@ -36,6 +36,11 @@ pub struct TxtView {
     text: String,
     /// Byte offsets of each logical line's start, indexed per `str::lines()`.
     line_starts: Vec<usize>,
+    /// Whether each line is plain printable ASCII. Such a line is one column
+    /// per byte, so its wrapped row count is a division instead of a measured
+    /// grapheme scan. Built alongside `line_starts` in the same pass over the
+    /// document.
+    plain_lines: Vec<bool>,
     /// The wrapped-row layout: each source line's first display row and row
     /// count. Only this index is kept, the display strings themselves are
     /// materialized on demand while a frame draws, so the whole re-wrapped
@@ -104,10 +109,11 @@ impl TxtView {
     }
 
     fn from_text(text: String) -> Self {
-        let line_starts = index_lines(&text);
+        let index = index_lines(&text);
         let mut view = TxtView {
             text,
-            line_starts,
+            line_starts: index.starts,
+            plain_lines: index.plain,
             row_layout: Vec::new(),
             offset: 0,
             max_offset: 0,
@@ -268,26 +274,53 @@ impl AsRef<str> for TxtView {
     }
 }
 
-/// Byte offsets of each line's content, matching `str::lines()`.
+/// A source line's start offset and whether it is plain printable ASCII.
+struct LineIndex {
+    starts: Vec<usize>,
+    plain: Vec<bool>,
+}
+
+/// Whether `line` is entirely printable ASCII (`0x20..=0x7e`). Such a line is
+/// exactly one terminal column per byte, so its wrapped row count is a plain
+/// division: no tab stop, control byte, CR or multi-byte sequence can widen a
+/// piece or merge two pieces into one cluster.
+fn is_plain(line: &[u8]) -> bool {
+    line.iter().all(|byte| (0x20..=0x7e).contains(byte))
+}
+
+/// Byte offsets of each line's content and its plain-ASCII flag, matching
+/// `str::lines()`.
 ///
 /// Each `\n` ends the line that precedes it, a segment after the last newline
 /// is a line only when the text does not end with one (the trailing
 /// terminator is final, `""` has no lines at all). The `\n` and any `\r`
 /// before it stay outside the line and are stripped by [`TxtView::line`].
-fn index_lines(text: &str) -> Vec<usize> {
+fn index_lines(text: &str) -> LineIndex {
     let bytes = text.as_bytes();
     let mut starts = Vec::new();
+    let mut plain = Vec::new();
     let mut start = 0;
     for (i, &byte) in bytes.iter().enumerate() {
         if byte == b'\n' {
             starts.push(start);
+            // `line()` strips the `\n` and a `\r` directly before it, so a
+            // CRLF terminator does not make the line complex
+            let end = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            plain.push(is_plain(&bytes[start..end]));
             start = i + 1;
         }
     }
     if !bytes.is_empty() && bytes[bytes.len() - 1] != b'\n' {
         starts.push(start);
+        // The final unterminated line keeps a trailing `\r`, exactly as
+        // `line()` does, so it is classified as complex
+        plain.push(is_plain(&bytes[start..]));
     }
-    starts
+    LineIndex { starts, plain }
 }
 
 #[cfg(test)]
