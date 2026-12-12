@@ -36,11 +36,17 @@ pub struct TxtView {
     text: String,
     /// Byte offsets of each logical line's start, indexed per `str::lines()`.
     line_starts: Vec<usize>,
-    /// Whether each line is plain printable ASCII. Such a line is one column
-    /// per byte, so its wrapped row count is a division instead of a measured
-    /// grapheme scan. Built alongside `line_starts` in the same pass over the
-    /// document.
+    /// Whether each line is eligible for the O(1) division fast path: pure
+    /// printable ASCII or printable ASCII interleaved only with zero-width SGR
+    /// and OSC8 escapes. Such a line is one column per printable byte, so its
+    /// wrapped row count is a division instead of a measured grapheme scan.
+    /// Built alongside `line_starts` in the same pass over the document.
     plain_lines: Vec<bool>,
+    /// The visible width of each plain line, present only when at least one
+    /// plain line contains zero-width escapes (so its width is no longer its
+    /// byte length). `None` for a document whose plain lines are all pure ASCII,
+    /// where `line(i).len()` is the width and no per-line widths are stored.
+    plain_widths: Option<Vec<u32>>,
     /// The wrapped-row layout: each source line's first display row and row
     /// count. Only this index is kept, the display strings themselves are
     /// materialized on demand while a frame draws, so the whole re-wrapped
@@ -114,6 +120,7 @@ impl TxtView {
             text,
             line_starts: index.starts,
             plain_lines: index.plain,
+            plain_widths: index.widths,
             row_layout: Vec::new(),
             offset: 0,
             max_offset: 0,
@@ -274,31 +281,66 @@ impl AsRef<str> for TxtView {
     }
 }
 
-/// A source line's start offset and whether it is plain printable ASCII.
+/// A source line's start offset, whether it lines up with the O(1) division
+/// fast path and the optional per-line visible widths that fast path needs.
 struct LineIndex {
     starts: Vec<usize>,
     plain: Vec<bool>,
+    widths: Option<Vec<u32>>,
 }
 
-/// Whether `line` is entirely printable ASCII (`0x20..=0x7e`). Such a line is
-/// exactly one terminal column per byte, so its wrapped row count is a plain
-/// division: no tab stop, control byte, CR or multi-byte sequence can widen a
-/// piece or merge two pieces into one cluster.
-fn is_plain(line: &[u8]) -> bool {
-    line.iter().all(|byte| (0x20..=0x7e).contains(byte))
+/// Record one line's classification into the parallel `plain` / `widths` vecs.
+///
+/// A plain line pushes its visible width (equal to its byte length for pure
+/// ASCII, smaller when it contains zero-width escapes). A complex line pushes
+/// `false` plus a placeholder width it never reads. Widths are only collected
+/// when the document contains an escape byte, so a pure-ASCII document keeps
+/// them implicit and allocates nothing.
+fn push_classified(
+    line: &str,
+    plain: &mut Vec<bool>,
+    widths: &mut Vec<u32>,
+    collect_widths: bool,
+    has_escaped_plain: &mut bool,
+) {
+    match crate::text::plain_visible_width(line) {
+        Some((width, has_escapes)) => {
+            plain.push(true);
+            if collect_widths {
+                widths.push(u32::try_from(width).unwrap_or(u32::MAX));
+            }
+            *has_escaped_plain |= has_escapes;
+        }
+        None => {
+            plain.push(false);
+            if collect_widths {
+                widths.push(0);
+            }
+        }
+    }
 }
 
-/// Byte offsets of each line's content and its plain-ASCII flag, matching
-/// `str::lines()`.
+/// Byte offsets of each line's content, its division-fast-path flag and (when
+/// needed) its visible width, matching `str::lines()`.
 ///
 /// Each `\n` ends the line that precedes it, a segment after the last newline
 /// is a line only when the text does not end with one (the trailing
 /// terminator is final, `""` has no lines at all). The `\n` and any `\r`
 /// before it stay outside the line and are stripped by [`TxtView::line`].
+///
+/// The width vec is kept only when a plain line contains zero-width escapes.
+/// Otherwise every plain line's width is its byte length and storing it would
+/// be redundant.
 fn index_lines(text: &str) -> LineIndex {
     let bytes = text.as_bytes();
+    // Widths are only needed when the document contains an escape byte. A
+    // pure-ASCII document keeps each plain line's width implicit (its byte
+    // length) and allocates nothing for the per-line widths.
+    let collect_widths = bytes.contains(&0x1b);
     let mut starts = Vec::new();
     let mut plain = Vec::new();
+    let mut widths = Vec::new();
+    let mut has_escaped_plain = false;
     let mut start = 0;
     for (i, &byte) in bytes.iter().enumerate() {
         if byte == b'\n' {
@@ -310,7 +352,13 @@ fn index_lines(text: &str) -> LineIndex {
             } else {
                 i
             };
-            plain.push(is_plain(&bytes[start..end]));
+            push_classified(
+                &text[start..end],
+                &mut plain,
+                &mut widths,
+                collect_widths,
+                &mut has_escaped_plain,
+            );
             start = i + 1;
         }
     }
@@ -318,9 +366,19 @@ fn index_lines(text: &str) -> LineIndex {
         starts.push(start);
         // The final unterminated line keeps a trailing `\r`, exactly as
         // `line()` does, so it is classified as complex
-        plain.push(is_plain(&bytes[start..]));
+        push_classified(
+            &text[start..],
+            &mut plain,
+            &mut widths,
+            collect_widths,
+            &mut has_escaped_plain,
+        );
     }
-    LineIndex { starts, plain }
+    LineIndex {
+        starts,
+        plain,
+        widths: has_escaped_plain.then_some(widths),
+    }
 }
 
 #[cfg(test)]

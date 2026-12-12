@@ -681,3 +681,83 @@ fn crlf_terminator_does_not_mark_a_line_complex() {
         "the stripped CRLF terminator must not make either line complex"
     );
 }
+
+#[test]
+fn styled_lines_count_by_visible_division() {
+    // SGR and OSC8 are zero-width, so a styled line made only of printable
+    // ASCII wraps by visible-width division, exactly like the measured scan.
+    for len in [1usize, 79, 80, 81, 400] {
+        let body = "x".repeat(len);
+        for styled in [
+            format!("\x1b[32m{body}\x1b[0m"),
+            format!("\x1b]8;;https://example.com\x1b\\{body}\x1b]8;;\x1b\\"),
+        ] {
+            for width in [10u16, 80] {
+                let w = usize::from(width);
+                let v = viewer(&styled, width);
+                assert!(v.plain_lines[0], "styled line must be plain: {styled:?}");
+                assert_eq!(
+                    v.display_len(),
+                    len.div_ceil(w),
+                    "visible division for {styled:?} width {width}"
+                );
+                assert_eq!(
+                    v.display_len(),
+                    crate::text::wrap_line_ansi_count(&styled, w, 0),
+                    "division must equal the measured scan: {styled:?} width {width}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn escape_only_line_still_counts_one_row() {
+    for line in [
+        "\x1b[0m",
+        "\x1b[31m\x1b[0m",
+        "\x1b]8;;u\x1b\\\x1b]8;;\x1b\\",
+    ] {
+        let v = viewer(line, 80);
+        assert!(v.plain_lines[0], "{line:?} is zero-width only");
+        assert_eq!(v.display_len(), 1, "{line:?} must render one row");
+        assert_eq!(
+            v.display_len(),
+            crate::text::wrap_line_ansi_count(line, 80, 0),
+            "{line:?} division must equal the measured scan"
+        );
+    }
+}
+
+#[test]
+fn escape_widths_are_stored_only_when_needed() {
+    let pure = viewer("plain ascii", 80);
+    assert!(pure.plain_widths.is_none(), "pure ASCII stores no widths");
+
+    let styled = viewer("\x1b[31mred\x1b[0m", 80);
+    assert!(
+        styled.plain_widths.is_some(),
+        "escaped plain lines store widths"
+    );
+    assert_eq!(styled.plain_widths.as_deref(), Some(&[3u32][..]));
+}
+
+#[test]
+fn visible_escapes_and_narrow_bytes_stay_complex() {
+    for line in [
+        "\x1b[2J",              // CSI J is visible caret text, not zero-width
+        "\x1b",                 // lone ESC
+        "\x1b]8;;unterminated", // OSC8 without a terminator
+        "\x1b[31m中",           // SGR plus a wide non-ASCII cluster
+        "\x1b[31m\t",           // SGR plus a tab
+        "a\x1bb",               // two-byte escape is visible
+    ] {
+        let v = viewer(line, 10);
+        assert!(!v.plain_lines[0], "{line:?} must classify as complex");
+        assert_eq!(
+            v.display_len(),
+            crate::text::wrap_line_ansi_count(line, 10, 0),
+            "{line:?} must keep the measured row count"
+        );
+    }
+}

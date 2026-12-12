@@ -123,15 +123,22 @@ impl TxtView {
     }
 
     /// Index each source line's wrapped display rows as (first row, row count)
-    /// pairs into `layout`, reusing its allocation. A plain printable-ASCII
-    /// line is counted by division (one column per byte); every other line is
+    /// pairs into `layout`, reusing its allocation. A plain line (printable
+    /// ASCII, optionally interleaved with zero-width SGR/OSC8 escapes) is
+    /// counted by division (one column per printable byte). Every other line is
     /// measured with [`wrap_line_ansi_count`] instead of building any row
     /// strings. The running `first_row` total chained end to end *is* the
-    /// display length, and empty lines still account for one blank row,
+    /// display length and empty lines still account for one blank row,
     /// exactly as the pre-index display did.
     fn build_row_layout(&self, geometry: LayoutGeometry, layout: &mut Vec<LineLayout>) {
         layout.clear();
         layout.reserve(self.line_count());
+        debug_assert!(
+            self.plain_widths
+                .as_ref()
+                .is_none_or(|widths| widths.len() == self.line_count()),
+            "plain_widths must hold one entry per line"
+        );
         let mut first_row: u32 = 0;
         for i in 0..self.line_count() {
             #[cfg(test)]
@@ -142,7 +149,15 @@ impl TxtView {
             let rows = if line.is_empty() {
                 1
             } else if self.plain_lines[i] {
-                line.len().div_ceil(geometry.avail)
+                // Plain lines are one column per printable byte. Their visible
+                // width is either the byte length (pure ASCII) or the stored
+                // count when zero-width escapes are present. Either way the
+                // row count is a division, never a grapheme scan.
+                let width = match &self.plain_widths {
+                    Some(widths) => usize::try_from(widths[i]).unwrap_or(usize::MAX),
+                    None => line.len(),
+                };
+                width.div_ceil(geometry.avail).max(1)
             } else {
                 wrap_line_ansi_count(line, geometry.avail, geometry.prefix_width)
             };

@@ -20,6 +20,44 @@ use self::wrap::cluster_width_at;
 
 pub(crate) use self::wrap::{WrappedLine, wrap_line_ansi, wrap_line_ansi_count};
 
+/// Classify `line` for the O(1) division fast path used by the row-count index.
+///
+/// Returns `Some((visible_width, has_escapes))` when the line is printable
+/// ASCII (`0x20..=0x7e`) interleaved only with zero-width SGR and OSC8
+/// sequences, where `visible_width` is the number of printable bytes (each one
+/// terminal column) and `has_escapes` says whether any escape was consumed (so
+/// the byte length no longer equals the visible width). Such a line wraps by
+/// division exactly like pure ASCII, because the escapes occupy no columns.
+///
+/// Any other escape, a tab, control byte, CR or non-ASCII byte returns `None`
+/// and keeps the line on the measured scan. The escape grammar is
+/// [`parse_escape`], the same one the wrapper uses, so the classifier can never
+/// disagree with it about what is zero-width.
+pub(crate) fn plain_visible_width(line: &str) -> Option<(usize, bool)> {
+    let bytes = line.as_bytes();
+    let mut visible_width = 0;
+    let mut has_escapes = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            let (end, kind) = parse_escape(bytes, i);
+            match kind {
+                Esc::Sgr | Esc::Osc8 => {
+                    has_escapes = true;
+                    i = end;
+                }
+                Esc::Visible => return None,
+            }
+        } else if (0x20..=0x7e).contains(&bytes[i]) {
+            visible_width += 1;
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some((visible_width, has_escapes))
+}
+
 /// Append the leading part of a display row that fits in `width` terminal
 /// columns to `buf` and return the columns written. SGR and OSC8 escapes pass
 /// through raw and take no width, every other escape is shown as caret
