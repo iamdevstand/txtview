@@ -163,7 +163,8 @@ impl TxtView {
                             let delta = self.jump_to_start();
                             self.apply_scroll(stdout, delta)?;
                         }
-                        (KeyCode::End, _) | (KeyCode::Char('G'), KeyModifiers::SHIFT) => {
+                        (KeyCode::End, _)
+                        | (KeyCode::Char('G'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                             let delta = self.jump_to_end();
                             self.apply_scroll(stdout, delta)?;
                         }
