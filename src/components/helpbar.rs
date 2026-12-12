@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Write as _};
 
 use crossterm::{
     QueueableCommand,
@@ -7,7 +7,7 @@ use crossterm::{
 };
 
 use crate::surface::{Anchor, Area, Component};
-use crate::text::{wrap_line_ansi, wrap_line_ansi_count};
+use crate::text::{wrap_line_ansi, wrap_line_ansi_count, write_visible_row};
 
 /// The built-in help text.
 pub(crate) const HELP_TEXT: &str =
@@ -103,12 +103,16 @@ impl Component for HelpBar<'_> {
         QueueableCommand::queue(out, Clear(ClearType::CurrentLine))?;
         write!(out, "{}", "─".repeat(cols))?;
 
+        let mut buf = Vec::with_capacity(usize::from(area.width) + 16);
         for offset in 1..=shown {
             let row = area.row.saturating_add(offset);
             let line = &rows[usize::from(offset - 1)];
-            QueueableCommand::queue(out, MoveTo(area.col, row))?;
-            QueueableCommand::queue(out, Clear(ClearType::CurrentLine))?;
-            write!(out, "{}", line)?;
+            buf.clear();
+            write!(buf, "{}", MoveTo(area.col, row))?;
+            let used = write_visible_row(line, usize::from(area.width), &mut buf);
+            let pad = usize::from(area.width).saturating_sub(used);
+            buf.resize(buf.len() + pad, b' ');
+            out.write_all(&buf)?;
         }
 
         Ok(())
@@ -160,6 +164,23 @@ mod tests {
         let out = render(HelpBar::new("ab", 2), 2, 24);
         assert!(out.contains("──"), "expected the separator row: {out:?}");
         assert!(out.contains("ab"), "expected the help text: {out:?}");
+    }
+
+    #[test]
+    fn expands_a_tab_instead_of_letting_it_reach_the_terminal() {
+        let out = render(HelpBar::new("a\tb", 8), 8, 24);
+        assert!(
+            !out.contains('\t'),
+            "a literal tab must never reach the terminal: {out:?}"
+        );
+        assert!(
+            out.contains("a       "),
+            "the tab gap must be painted as spaces: {out:?}"
+        );
+        assert!(
+            out.contains("b       "),
+            "the following row must pad to the area width: {out:?}"
+        );
     }
 
     #[test]
