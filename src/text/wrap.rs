@@ -77,11 +77,25 @@ fn measure_piece<'a>(
             }
         }
     } else {
-        // Process a full extended grapheme cluster together so a wrap can
-        // never split a base char from its combining marks, skin-tone
-        // modifiers, ZWJ sequences or flag pairs
-        let cluster = &line[i..].graphemes(true).next().unwrap_or_default();
-        let is_tab = *cluster == "\t";
+        // An ASCII byte followed by another ASCII byte is its own grapheme
+        // cluster, with the single exception of CR x LF. Indexed lines never
+        // contain `\n` (it splits them), but the guard keeps an embedded CRLF
+        // exact for any caller. Taking the single byte here skips grapheme
+        // segmentation and the width table for the bulk of plain,
+        // tab-indented and styled-ASCII text. Everything else (multi-byte
+        // UTF-8, combining marks, skin-tone modifiers, ZWJ sequences, flags)
+        // still goes through full extended-grapheme segmentation so a wrap
+        // can never split it.
+        let next = bytes.get(i + 1);
+        let whole_ascii_byte = bytes[i] < 0x80
+            && next.is_none_or(|b| *b < 0x80)
+            && !(bytes[i] == b'\r' && next == Some(&b'\n'));
+        let cluster = if whole_ascii_byte {
+            &line[i..i + 1]
+        } else {
+            line[i..].graphemes(true).next().unwrap_or_default()
+        };
+        let is_tab = cluster == "\t";
         let end = i + cluster.len();
         let c = cluster.chars().next().unwrap_or('\u{fffd}');
         // Map the character to the text placed in the chunk, neutralizing
@@ -822,10 +836,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ascii_lines_wrap_by_division() {
+        // A line of printable ASCII is one column per byte, so the hard wrap
+        // is exactly ceil(len / width). The byte-fast cluster path must agree
+        // with that closed form, and the builder with the counter.
+        for len in 0..=40 {
+            let line: String = (0..len)
+                .map(|i| char::from(b'!' + (i % 90) as u8))
+                .collect();
+            for width in 1..=12 {
+                let expected = line.len().div_ceil(width).max(1);
+                assert_eq!(
+                    wrap_line_ansi_count(&line, width, 0),
+                    expected,
+                    "count({line:?}, width {width})"
+                );
+                assert_eq!(
+                    wrap_line_ansi(&line, width, 0).len(),
+                    expected,
+                    "build({line:?}, width {width})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crlf_pair_stays_one_cluster() {
+        // CR x LF is the one ASCII-to-ASCII grapheme merge. The fast path must
+        // not split it into two control pieces. It measures two columns, so
+        // "a\r\nb" is exactly four columns and fits a width of four.
+        assert_eq!(wrap_line_ansi_count("a\r\nb", 4, 0), 1);
+        assert_eq!(wrap_line_ansi_count("ab\r\ncd", 5, 0), 2);
+        assert_eq!(
+            wrap_line_ansi_count("ab\r\ncd", 5, 0),
+            wrap_line_ansi("ab\r\ncd", 5, 0).len()
+        );
+    }
+
     /// Inputs for the scan checks and the count cross-check: styled and plain
     /// text, tabs, wide graphemes, control bytes and OSC8 hyperlinks, across
     /// a spread of widths and prefixes.
-    fn scan_corpus() -> [&'static str; 25] {
+    fn scan_corpus() -> [&'static str; 26] {
         [
             "",
             "abc",
@@ -836,6 +888,7 @@ mod tests {
             "abcdefgh\tx",
             "ab\tcd",
             "abcdefghij",
+            "a\r\nb",
             "\x1b[31mhello\x1b[0m",
             "\x1b[31m12345\x1b[0m",
             "\x1b[1m\x1b[31mabcdef\x1b[0m",
