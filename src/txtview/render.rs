@@ -74,7 +74,7 @@ impl TxtView {
             canvas.place(ScrollBar::new(
                 geometry,
                 Orientation::Vertical,
-                self.drag_grab_offset,
+                self.drag_grab_position,
             ));
         }
         canvas.fill(Content::new(|row| self.display_row(row), self.offset));
@@ -417,7 +417,7 @@ mod tests {
     fn resize_during_drag_keeps_the_grab_consistent() {
         let mut v = scrolling_viewer(100, 20, 40);
         assert!(v.scrollbar_active, "fixture must overflow");
-        v.drag_grab_offset = Some(1);
+        v.drag_grab_position = Some(1);
 
         assert!(
             v.compose()
@@ -433,7 +433,7 @@ mod tests {
         v = v.with_config(config);
         assert!(v.scrollbar_active, "still overflows after the shrink");
         assert!(
-            v.drag_grab_offset.is_some(),
+            v.drag_grab_position.is_some(),
             "an Up event that never arrived must leave the grab armed"
         );
         assert!(
@@ -443,7 +443,7 @@ mod tests {
             "a drag must keep working across the resize"
         );
 
-        v.drag_grab_offset = None;
+        v.drag_grab_position = None;
         assert_eq!(
             v.compose().press(39, 2, v.max_offset, Gesture::Drag),
             None,

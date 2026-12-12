@@ -187,15 +187,15 @@ impl TxtView {
                             Gesture::Press,
                         );
                         match request {
-                            Some(Request::Grab { grab_offset }) => {
-                                self.drag_grab_offset = Some(grab_offset);
+                            Some(Request::Grab { grab_position }) => {
+                                self.drag_grab_position = Some(grab_position);
                                 self.draw(stdout)?;
                             }
                             Some(Request::DragTo {
                                 target,
-                                grab_offset,
+                                grab_position,
                             }) => {
-                                self.drag_grab_offset = Some(grab_offset);
+                                self.drag_grab_position = Some(grab_position);
                                 let delta = self.scroll_to(target);
                                 self.apply_scroll(stdout, delta)?;
                                 if delta == 0 {
@@ -208,7 +208,9 @@ impl TxtView {
                             None => {}
                         }
                     }
-                    MouseEventKind::Drag(MouseButton::Left) if self.drag_grab_offset.is_some() => {
+                    MouseEventKind::Drag(MouseButton::Left)
+                        if self.drag_grab_position.is_some() =>
+                    {
                         let request = self.compose().press(
                             mouse.column,
                             mouse.row,
@@ -220,8 +222,8 @@ impl TxtView {
                             self.apply_scroll(stdout, delta)?;
                         }
                     }
-                    MouseEventKind::Up(_) if self.drag_grab_offset.is_some() => {
-                        self.drag_grab_offset = None;
+                    MouseEventKind::Up(_) if self.drag_grab_position.is_some() => {
+                        self.drag_grab_position = None;
                         self.draw(stdout)?;
                     }
                     _ => {}

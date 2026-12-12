@@ -86,33 +86,34 @@ pub(crate) enum Orientation {
 /// highlighted while dragged) sits between blank track runs.
 /// [`TxtView::scroll_geometry`](crate::txtview::TxtView) decides whether the
 /// scrollbar is needed and how the thumb is shaped, this component only draws
-/// a given geometry. A `grab_offset` of `Some(..)` marks the bar as being
+/// a given geometry. A `grab_position` of `Some(..)` marks the bar as being
 /// dragged, the thumb is painted with the dragging fill and drags along the
 /// bar map back to scroll offsets from that same grab. When both scrollbars
 /// are shown at once the corner cell is painted by whichever renders last.
 pub(crate) struct ScrollBar {
     geometry: ScrollGeometry,
     orientation: Orientation,
-    /// The offset a drag grabbed the thumb at, `Some` only while dragging.
-    grab_offset: Option<usize>,
+    /// The position along the track a drag grabbed the thumb at, `Some` only
+    /// while dragging.
+    grab_position: Option<usize>,
 }
 
 impl ScrollBar {
     pub(crate) fn new(
         geometry: ScrollGeometry,
         orientation: Orientation,
-        grab_offset: Option<usize>,
+        grab_position: Option<usize>,
     ) -> Self {
         ScrollBar {
             geometry,
             orientation,
-            grab_offset,
+            grab_position,
         }
     }
 
     fn cell(&self, i: usize) -> char {
         if i >= self.geometry.top && i < self.geometry.top + self.geometry.size {
-            if self.grab_offset.is_some() {
+            if self.grab_position.is_some() {
                 THUMB_DRAGGED
             } else {
                 THUMB_IDLE
@@ -159,7 +160,7 @@ impl Component for ScrollBar {
             Gesture::Press => {
                 if y >= self.geometry.top && y < self.geometry.top + self.geometry.size {
                     return Some(Request::Grab {
-                        grab_offset: y - self.geometry.top,
+                        grab_position: y - self.geometry.top,
                     });
                 }
                 let size = self.geometry.size.max(1);
@@ -171,17 +172,17 @@ impl Component for ScrollBar {
                     .offset_from_thumb_top(i64::try_from(center).unwrap_or(i64::MAX), max_offset);
                 Some(Request::DragTo {
                     target,
-                    grab_offset: size / 2,
+                    grab_position: size / 2,
                 })
             }
             Gesture::Drag => {
-                let grab_offset = self.grab_offset?;
+                let grab_position = self.grab_position?;
                 let top = i64::try_from(y).unwrap_or(i64::MAX)
-                    - i64::try_from(grab_offset).unwrap_or(i64::MAX);
+                    - i64::try_from(grab_position).unwrap_or(i64::MAX);
                 let target = self.geometry.offset_from_thumb_top(top, max_offset);
                 Some(Request::DragTo {
                     target,
-                    grab_offset,
+                    grab_position,
                 })
             }
         }
@@ -411,13 +412,13 @@ mod tests {
     }
 
     #[test]
-    fn press_on_the_thumb_starts_a_grab_and_keeps_the_offset() {
+    fn press_on_the_thumb_starts_a_grab_and_keeps_the_position() {
         let bar = ScrollBar::new(geometry(), Orientation::Vertical, None);
         let area = placed(&bar);
         assert_eq!(
             bar.press(area, (area.col, 2), 100, Gesture::Press),
-            Some(Request::Grab { grab_offset: 1 }),
-            "a press inside the thumb (rows 1..4) must grab at its offset"
+            Some(Request::Grab { grab_position: 1 }),
+            "a press inside the thumb (rows 1..4) must grab at its position"
         );
     }
 
@@ -433,8 +434,8 @@ mod tests {
                 target,
                 Request::DragTo {
                     target,
-                    grab_offset
-                } if grab_offset < 3 && target > 0
+                    grab_position
+                } if grab_position < 3 && target > 0
             ),
             "a press below the thumb must jump forward: {target:?}"
         );
@@ -460,9 +461,9 @@ mod tests {
             drag,
             Request::DragTo {
                 target: 0,
-                grab_offset: 1
+                grab_position: 1
             },
-            "grab at offset 1 over the track's first cell pins the thumb at the start"
+            "grab at position 1 over the track's first cell pins the thumb at the start"
         );
     }
 
@@ -470,7 +471,7 @@ mod tests {
     fn stationary_drag_after_a_track_press_keeps_the_thumb_still() {
         // A track press centers the thumb under the pointer and grabs it at
         // that center, so a drag that never leaves the cell must not move the
-        // thumb again. The press and the drag have to agree on the offset for
+        // thumb again. The press and the drag have to agree on the position for
         // every thumb size, not just even ones.
         for size in 1..=5 {
             let geometry = ScrollGeometry {
@@ -481,22 +482,22 @@ mod tests {
             let bar = ScrollBar::new(geometry, Orientation::Vertical, None);
             let area = placed(&bar);
             let y = 7;
-            let (target, grab_offset) = match bar
+            let (target, grab_position) = match bar
                 .press(area, (area.col, y), 30, Gesture::Press)
                 .expect("a track press must answer")
             {
                 Request::DragTo {
                     target,
-                    grab_offset,
-                } => (target, grab_offset),
+                    grab_position,
+                } => (target, grab_position),
                 request => panic!("expected a drag request, got {request:?}"),
             };
             assert_eq!(
-                grab_offset,
+                grab_position,
                 size / 2,
                 "a track press grabs the thumb at its center"
             );
-            let grabbed = ScrollBar::new(geometry, Orientation::Vertical, Some(grab_offset));
+            let grabbed = ScrollBar::new(geometry, Orientation::Vertical, Some(grab_position));
             let drag = grabbed
                 .press(area, (area.col, y), 30, Gesture::Drag)
                 .expect("a grabbed bar must answer");
@@ -511,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_answers_from_its_grab_offset_only_while_grabbing() {
+    fn drag_answers_from_its_grab_position_only_while_grabbing() {
         let idle = ScrollBar::new(geometry(), Orientation::Vertical, None);
         let area = placed(&idle);
         assert_eq!(
@@ -529,9 +530,9 @@ mod tests {
             at_top,
             Request::DragTo {
                 target: 0,
-                grab_offset: 1
+                grab_position: 1
             },
-            "grab at offset 1 with the pointer at row 1 pins the thumb at the top"
+            "grab at position 1 with the pointer at row 1 pins the thumb at the top"
         );
         let at_bottom = grabbed
             .press(area, (area.col, area.height - 1), 100, Gesture::Drag)
@@ -540,7 +541,7 @@ mod tests {
             at_bottom,
             Request::DragTo {
                 target: 100,
-                grab_offset: 1
+                grab_position: 1
             },
             "the thumb travel must reach max_offset"
         );

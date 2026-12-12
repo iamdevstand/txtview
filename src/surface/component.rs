@@ -6,12 +6,12 @@ use super::Area;
 /// variants are the viewer's verbs; a piece answers with the one it wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Request {
-    /// Start dragging this piece: grab it at the offset and keep the current
+    /// Start dragging this piece: grab it at the position and keep the current
     /// viewport position for now.
-    Grab { grab_offset: usize },
+    Grab { grab_position: usize },
     /// Move the viewport so `target` is at the top and keep dragging, with
-    /// the grab offset.
-    DragTo { target: usize, grab_offset: usize },
+    /// the grab position.
+    DragTo { target: usize, grab_position: usize },
 }
 
 /// The gesture event the canvas is asking a piece about.
@@ -56,7 +56,7 @@ pub(crate) trait Component {
     /// A piece maps the pointer from its own layout. On a
     /// [`Gesture::Press`] the canvas matched the cell to this piece's area,
     /// on a [`Gesture::Drag`] the piece is being dragged, so it maps from the
-    /// grab offset it was created with.
+    /// grab position it was created with.
     ///
     /// `max_offset` is the viewer's current range: the largest value a piece
     /// may ask the viewport to reach, which pieces calibrate positions

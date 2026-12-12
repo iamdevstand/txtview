@@ -48,7 +48,7 @@ pub struct TxtView {
     /// The display options in effect.
     config: TxtViewConfig,
     /// Where a live scrollbar drag grabbed the thumb, `Some` while dragging.
-    drag_grab_offset: Option<usize>,
+    drag_grab_position: Option<usize>,
     /// Whether the document qualifies for a scrollbar: set from
     /// `config.show_scrollbar` and kept only while the document overflows
     /// the viewport and the track can host a moving thumb. The column is
@@ -112,7 +112,7 @@ impl TxtView {
             offset: 0,
             max_offset: 0,
             config: TxtViewConfig::default(),
-            drag_grab_offset: None,
+            drag_grab_position: None,
             scrollbar_active: false,
             display_geometry: None,
             cell_size: Self::query_size(),
