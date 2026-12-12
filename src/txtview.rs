@@ -21,7 +21,7 @@ use layout::{LayoutGeometry, LineLayout};
 /// ```
 /// use txtview::{TxtView, TxtViewConfig};
 ///
-/// let mut viewer = TxtView::new("hello world")
+/// let viewer = TxtView::new("hello world")
 ///     .with_config(TxtViewConfig::default());
 /// ```
 ///
