@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The row layout index stores each source line's starting row and row count as `u32` instead of `usize`, halving the index to 8 bytes per source line on 64-bit platforms. Counts beyond `u32::MAX` saturate, a limit far past what the viewer can hold in memory.
+- A redraw reuses the terminal size cached from the last query instead of querying it again before every frame.
+
+### Fixed
+
+- Plain `G` (no modifier) jumps to the end, so the binding works as documented. It previously required Shift.
+- The help bar renders its rows through the same tab-safe write layer as the content, so a tab in the help text expands to spaces instead of advancing the terminal past unpainted cells.
+
 ## [0.1.4] - 2026-10-11
 
 ### Added
