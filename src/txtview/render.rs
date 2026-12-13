@@ -6,12 +6,14 @@ use std::io;
 
 use crossterm::{
     QueueableCommand,
-    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+    cursor::MoveTo,
+    queue,
+    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, ScrollDown, ScrollUp},
 };
 
 use super::TxtView;
 use crate::components::{Content, HelpBar, Orientation, ScrollBar};
-use crate::surface::Canvas;
+use crate::surface::{Area, Canvas, Component};
 
 impl TxtView {
     /// Compose the viewer's pieces into a canvas and paint it.
@@ -47,6 +49,83 @@ impl TxtView {
         stdout.queue(EndSynchronizedUpdate)?;
         stdout.flush()?;
         Ok(())
+    }
+
+    fn content_area(&self, has_scrollbar: bool) -> Area {
+        let width = self.content_cols().saturating_sub(u16::from(has_scrollbar));
+        Area {
+            col: 0,
+            row: 0,
+            width,
+            height: self.visible_rows(),
+        }
+    }
+
+    pub(super) fn draw_scroll(
+        &mut self,
+        stdout: &mut impl io::Write,
+        delta: isize,
+    ) -> io::Result<()> {
+        let scrollbar = self.scroll_geometry();
+        let area = self.content_area(scrollbar.is_some());
+        let amount = delta.unsigned_abs();
+        if area.width == 0 || area.height == 0 || amount == 0 || amount >= usize::from(area.height)
+        {
+            return self.draw(stdout);
+        }
+        let amount_u16 = u16::try_from(amount).unwrap_or(area.height);
+        stdout.queue(BeginSynchronizedUpdate)?;
+        let top = area.row + 1;
+        let bottom = area.row + area.height;
+        let result = (|| {
+            // DECSTBM limits scrolling to the content rows. Reset before
+            // repainting so any later draw sees the default region.
+            write!(stdout, "\x1b[{};{}r", top, bottom)?;
+            if delta > 0 {
+                queue!(stdout, MoveTo(area.col, area.row), ScrollUp(amount_u16))?;
+            } else {
+                queue!(stdout, MoveTo(area.col, area.row), ScrollDown(amount_u16))?;
+            }
+            write!(stdout, "\x1b[r")?;
+
+            let (start, end) = if delta > 0 {
+                (area.height - amount_u16, area.height)
+            } else {
+                (0, amount_u16)
+            };
+            Content::new(
+                |row| self.display_row(row),
+                self.offset + usize::from(start),
+            )
+            .render(
+                Area {
+                    col: area.col,
+                    row: area.row + start,
+                    width: area.width,
+                    height: end - start,
+                },
+                stdout,
+            )?;
+
+            if let Some(geometry) = scrollbar {
+                let sb = ScrollBar::new(geometry, Orientation::Vertical, self.drag_grab_position);
+                let sb_area = Area {
+                    col: area.col + area.width,
+                    row: area.row,
+                    width: 1,
+                    height: area.height,
+                };
+                sb.render(sb_area, stdout)?;
+            }
+
+            Ok(())
+        })();
+        // Best-effort teardown: attempt every step even if an earlier one
+        // failed, then report the first error from the scroll or teardown.
+        let reset = write!(stdout, "\x1b[r");
+        let end = stdout.queue(EndSynchronizedUpdate).map(|_| ());
+        let flush = stdout.flush();
+        result.and(reset.and(end.and(flush)))
     }
 
     /// Rebuild the current frame's [`Canvas`] from the viewer's last-drawn
@@ -370,6 +449,161 @@ mod tests {
         assert_eq!(
             second, "\x1b[?2026h\x1b[1;1Hab      \x1b[2;1Hcd      \x1b[?2026l",
             "frame 2 must repaint the gap a literal tab byte would have skipped: {second:?}"
+        );
+    }
+
+    #[test]
+    fn draw_scroll_repaints_only_the_exposed_rows_and_the_scrollbar() {
+        let text = (0..40)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = TxtViewConfig {
+            viewport_height: Some(5),
+            viewport_width: Some(10),
+            show_help_bar: false,
+            show_scrollbar: true,
+            ..TxtViewConfig::default()
+        };
+        let mut v = TxtView::new(&text).with_config(config);
+        v.scroll_down(1);
+
+        let mut out = Vec::new();
+        v.draw_scroll(&mut out, 1).unwrap();
+        let shown = String::from_utf8_lossy(&out);
+        assert!(
+            shown.contains("\x1b[1;5r"),
+            "the scroll region must cover only the content rows: {shown:?}"
+        );
+        assert!(
+            shown.contains("\x1b[r"),
+            "the scroll region must be reset: {shown:?}"
+        );
+        assert!(
+            shown.contains("line 5"),
+            "the newly exposed bottom row must be painted: {shown:?}"
+        );
+        assert!(
+            shown.contains(THUMB_IDLE) && shown.contains(TRACK),
+            "the scrollbar column must be repainted after the scroll: {shown:?}"
+        );
+
+        assert!(
+            shown.contains("\x1b[1;1H\x1b[1S"),
+            "the content must scroll from its top-left cell: {shown:?}"
+        );
+        assert!(
+            shown.contains("\x1b[5;1Hline 5"),
+            "the bottom row must be addressed directly: {shown:?}"
+        );
+        for row in 2..=4 {
+            assert!(
+                !shown.contains(&format!("\x1b[{row};1H")),
+                "row {row} was not exposed and must not be repainted: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_scroll_repaints_the_top_row_when_scrolling_back() {
+        let text = (0..40)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = TxtViewConfig {
+            viewport_height: Some(5),
+            viewport_width: Some(10),
+            show_help_bar: false,
+            show_scrollbar: false,
+            ..TxtViewConfig::default()
+        };
+        let mut v = TxtView::new(&text).with_config(config);
+        assert_eq!(v.scroll_down(1), 1);
+        assert_eq!(v.scroll_up(1), -1);
+
+        let mut out = Vec::new();
+        v.draw_scroll(&mut out, -1).unwrap();
+        let shown = String::from_utf8_lossy(&out);
+        assert!(
+            shown.contains("\x1b[1;5r"),
+            "the scroll region must cover only the content rows: {shown:?}"
+        );
+        assert!(
+            shown.contains("\x1b[1;1H\x1b[1T"),
+            "the content must scroll down from its top-left cell: {shown:?}"
+        );
+        assert!(
+            shown.contains("\x1b[1;1Hline 0"),
+            "the newly exposed top row must be painted: {shown:?}"
+        );
+        for row in 2..=5 {
+            assert!(
+                !shown.contains(&format!("\x1b[{row};1H")),
+                "row {row} was not exposed and must not be repainted: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_scroll_falls_back_to_a_full_frame_for_large_deltas() {
+        let text = (0..40)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = TxtViewConfig {
+            viewport_height: Some(5),
+            viewport_width: Some(10),
+            show_help_bar: false,
+            show_scrollbar: false,
+            ..TxtViewConfig::default()
+        };
+        let mut scrolled = TxtView::new(&text).with_config(config.clone());
+        assert_eq!(scrolled.scroll_down(5), 5);
+        let mut drawn = TxtView::new(&text).with_config(config);
+        assert_eq!(drawn.scroll_down(5), 5);
+
+        let mut actual = Vec::new();
+        scrolled.draw_scroll(&mut actual, 5).unwrap();
+        let mut expected = Vec::new();
+        drawn.draw(&mut expected).unwrap();
+        assert_eq!(
+            actual, expected,
+            "a full-page scroll must redraw exactly like draw"
+        );
+    }
+
+    #[test]
+    fn draw_scroll_stops_before_the_help_bar() {
+        let text = (0..40)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = TxtViewConfig {
+            viewport_height: Some(12),
+            viewport_width: Some(40),
+            show_help_bar: true,
+            show_scrollbar: false,
+            ..TxtViewConfig::default()
+        };
+        let mut v = TxtView::new(&text).with_config(config);
+        let content_rows = v.visible_rows();
+        assert!(content_rows < 12, "the help bar must be visible");
+        assert_eq!(v.scroll_down(1), 1);
+
+        let mut out = Vec::new();
+        v.draw_scroll(&mut out, 1).unwrap();
+        let shown = String::from_utf8_lossy(&out);
+        assert!(
+            shown.contains(&format!("\x1b[1;{content_rows}r")),
+            "the scroll region must stop above the help bar: {shown:?}"
+        );
+        assert!(
+            shown.contains(&format!("\x1b[{content_rows};1Hline {content_rows}")),
+            "the bottom content row must be painted: {shown:?}"
+        );
+        assert!(
+            !shown.contains(&format!("\x1b[{};1H", content_rows + 1)),
+            "the help bar rows must not be repainted: {shown:?}"
         );
     }
 

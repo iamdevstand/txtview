@@ -251,7 +251,7 @@ impl TxtView {
 
     fn apply_scroll(&mut self, stdout: &mut impl io::Write, delta: isize) -> io::Result<()> {
         if delta != 0 {
-            self.draw(stdout)?;
+            self.draw_scroll(stdout, delta)?;
         }
         Ok(())
     }
