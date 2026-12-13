@@ -6,6 +6,19 @@ use crate::components::HelpBar;
 use crate::components::scrollbar::ScrollGeometry;
 use crate::text::{WrappedLine, wrap_line_ansi_count};
 
+/// A pass with at least this many lines always parallelizes. It walks every
+/// line and a plain line costs one division regardless of its length, so the
+/// line count, not the byte size, predicts the work.
+pub(super) const PARALLEL_MIN_LINES: usize = 90 * 1024;
+
+/// Few-but-large complex lines are worth threading once the grapheme scan has
+/// this many bytes to chew through, even below the line floor.
+pub(super) const PARALLEL_MIN_BYTES_COMPLEX: usize = 1 << 20;
+
+/// The most threads a layout pass uses, so a many-core machine does not pay for
+/// threads the memory-bound scan cannot use.
+pub(super) const MAX_LAYOUT_WORKERS: usize = 8;
+
 /// The decimal digit count of `n`, allocation-free. `decimals(0)` is `1`,
 /// so a zero value still counts a digit.
 pub(super) fn decimals(n: usize) -> usize {
@@ -33,6 +46,20 @@ pub(super) struct LayoutGeometry {
 pub(super) struct LineLayout {
     pub(super) first_row: u32,
     pub(super) rows: u32,
+}
+
+/// Chain per-line row counts into absolute display rows, saturating the running
+/// total so the dense index cannot overflow. The counts must already be filled.
+pub(super) fn chain_rows(layout: &mut [LineLayout]) {
+    let mut first_row = 0u32;
+    for entry in layout {
+        #[cfg(test)]
+        {
+            super::test_metrics::bump_wrap();
+        }
+        entry.first_row = first_row;
+        first_row = first_row.saturating_add(entry.rows);
+    }
 }
 
 impl TxtView {
@@ -122,49 +149,145 @@ impl TxtView {
         }
     }
 
+    /// The wrapped row count of source line `i`, saturated to `u32` so the
+    /// layout index stays compact. Plain lines are one column per printable
+    /// byte, so their count is a division, every other line is measured.
+    fn row_count(&self, i: usize, geometry: LayoutGeometry) -> u32 {
+        let line = self.line(i);
+        let rows = if line.is_empty() {
+            1
+        } else if self.plain_lines[i] {
+            // The visible width is either the byte length (pure ASCII) or the
+            // stored count when zero-width escapes are present. Either way the
+            // row count is a division, never a grapheme scan.
+            let width = match &self.plain_widths {
+                Some(widths) => usize::try_from(widths[i]).unwrap_or(usize::MAX),
+                None => line.len(),
+            };
+            width.div_ceil(geometry.avail).max(1)
+        } else {
+            wrap_line_ansi_count(line, geometry.avail, geometry.prefix_width)
+        };
+        u32::try_from(rows).unwrap_or(u32::MAX)
+    }
+
+    /// Fill each entry's `rows` count, splitting the lines across `workers`
+    /// scoped threads when there is more than one. Each worker owns a
+    /// contiguous slice of `layout`, so the writes never overlap and the result
+    /// is identical for any worker count. `workers` is explicit so tests can
+    /// force the threaded path regardless of document size. Lines are split by
+    /// count, not by byte length, so a document dominated by one very long line
+    /// is measured mostly on one worker (a single line is one unit here). If a
+    /// worker cannot start, the whole pass is redone on this thread so a tight
+    /// thread limit cannot panic a rebuild.
+    pub(super) fn fill_rows(
+        &self,
+        geometry: LayoutGeometry,
+        layout: &mut [LineLayout],
+        workers: usize,
+    ) {
+        let workers = workers.min(MAX_LAYOUT_WORKERS).min(layout.len()).max(1);
+        if workers == 1 {
+            self.fill_rows_sequential(geometry, layout);
+            return;
+        }
+        let chunk = layout.len().div_ceil(workers);
+        let mut spawned = true;
+        std::thread::scope(|scope| {
+            for (group, slice) in layout.chunks_mut(chunk).enumerate() {
+                let base = group * chunk;
+                if self.spawn_chunk(scope, base, slice, geometry).is_err() {
+                    spawned = false;
+                    break;
+                }
+            }
+        });
+        if !spawned {
+            // Some spawns may already be running, but the scope has joined
+            // them. Redo the pass inline so every row count is filled.
+            self.fill_rows_sequential(geometry, layout);
+        }
+    }
+
+    /// The single-threaded fill used for small documents and as the fallback
+    /// when a worker thread cannot start.
+    fn fill_rows_sequential(&self, geometry: LayoutGeometry, layout: &mut [LineLayout]) {
+        for (i, entry) in layout.iter_mut().enumerate() {
+            entry.rows = self.row_count(i, geometry);
+        }
+    }
+
+    /// Spawn one worker that fills `slice`'s row counts, indexing from `base`.
+    /// Returning the OS error lets `fill_rows` fall back instead of panicking.
+    fn spawn_chunk<'scope, 'env>(
+        &'scope self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        base: usize,
+        slice: &'scope mut [LineLayout],
+        geometry: LayoutGeometry,
+    ) -> std::io::Result<()> {
+        #[cfg(test)]
+        if super::test_metrics::take_spawn_failure() {
+            return Err(std::io::Error::other("simulated spawn failure"));
+        }
+        std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                for (offset, entry) in slice.iter_mut().enumerate() {
+                    entry.rows = self.row_count(base + offset, geometry);
+                }
+            })
+            .map(|_| ())
+    }
+
+    /// How many threads a layout pass should use for `lines` source lines.
+    /// Small documents stay on one thread. A pass with many lines parallelizes
+    /// because it walks every line and a complex document also crosses over
+    /// once its bytes are enough to justify the grapheme scan.
+    pub(super) fn layout_workers(&self, lines: usize) -> usize {
+        Self::workers_for(self.text.len(), lines, self.all_plain)
+    }
+
+    /// The worker count for a document of `bytes` bytes and `lines` lines.
+    /// Split out so the gating can be tested without allocating huge documents.
+    pub(super) fn workers_for(bytes: usize, lines: usize, all_plain: bool) -> usize {
+        if lines < 2 {
+            return 1;
+        }
+        let eligible =
+            lines >= PARALLEL_MIN_LINES || (!all_plain && bytes >= PARALLEL_MIN_BYTES_COMPLEX);
+        if !eligible {
+            return 1;
+        }
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        cores.min(MAX_LAYOUT_WORKERS).min(lines)
+    }
+
     /// Index each source line's wrapped display rows as (first row, row count)
     /// pairs into `layout`, reusing its allocation. A plain line (printable
     /// ASCII, optionally interleaved with zero-width SGR/OSC8 escapes) is
     /// counted by division (one column per printable byte). Every other line is
     /// measured with [`wrap_line_ansi_count`] instead of building any row
-    /// strings. The running `first_row` total chained end to end *is* the
-    /// display length and empty lines still account for one blank row,
+    /// strings. The counts are filled in parallel and then chained into
+    /// absolute display rows in one pass, so the running total is identical no
+    /// matter the worker count. Empty lines still account for one blank row,
     /// exactly as the pre-index display did.
     fn build_row_layout(&self, geometry: LayoutGeometry, layout: &mut Vec<LineLayout>) {
-        layout.clear();
-        layout.reserve(self.line_count());
+        let count = self.line_count();
+        layout.resize(
+            count,
+            LineLayout {
+                first_row: 0,
+                rows: 0,
+            },
+        );
         debug_assert!(
             self.plain_widths
                 .as_ref()
-                .is_none_or(|widths| widths.len() == self.line_count()),
+                .is_none_or(|widths| widths.len() == count),
             "plain_widths must hold one entry per line"
         );
-        let mut first_row: u32 = 0;
-        for i in 0..self.line_count() {
-            #[cfg(test)]
-            {
-                super::test_metrics::bump_wrap();
-            }
-            let line = self.line(i);
-            let rows = if line.is_empty() {
-                1
-            } else if self.plain_lines[i] {
-                // Plain lines are one column per printable byte. Their visible
-                // width is either the byte length (pure ASCII) or the stored
-                // count when zero-width escapes are present. Either way the
-                // row count is a division, never a grapheme scan.
-                let width = match &self.plain_widths {
-                    Some(widths) => usize::try_from(widths[i]).unwrap_or(usize::MAX),
-                    None => line.len(),
-                };
-                width.div_ceil(geometry.avail).max(1)
-            } else {
-                wrap_line_ansi_count(line, geometry.avail, geometry.prefix_width)
-            };
-            let rows = u32::try_from(rows).unwrap_or(u32::MAX);
-            layout.push(LineLayout { first_row, rows });
-            first_row = first_row.saturating_add(rows);
-        }
+        self.fill_rows(geometry, layout, self.layout_workers(count));
+        chain_rows(layout);
     }
 
     /// The number of wrapped rows in the current layout: the whole document,

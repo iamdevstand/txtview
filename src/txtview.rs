@@ -47,6 +47,9 @@ pub struct TxtView {
     /// byte length). `None` for a document whose plain lines are all pure ASCII,
     /// where `line(i).len()` is the width and no per-line widths are stored.
     plain_widths: Option<Vec<u32>>,
+    /// Whether every source line is on the division fast path. A single complex
+    /// line lowers the size at which row measurement switches to threads.
+    all_plain: bool,
     /// The wrapped-row layout: each source line's first display row and row
     /// count. Only this index is kept, the display strings themselves are
     /// materialized on demand while a frame draws, so the whole re-wrapped
@@ -116,11 +119,13 @@ impl TxtView {
 
     fn from_text(text: String) -> Self {
         let index = index_lines(&text);
+        let all_plain = index.plain.iter().all(|&plain| plain);
         let mut view = TxtView {
             text,
             line_starts: index.starts,
             plain_lines: index.plain,
             plain_widths: index.widths,
+            all_plain,
             row_layout: Vec::new(),
             offset: 0,
             max_offset: 0,
@@ -443,6 +448,7 @@ pub(crate) mod test_metrics {
         static WRAPS: Cell<usize> = const { Cell::new(0) };
         static MATERIALIZED: Cell<usize> = const { Cell::new(0) };
         static HELP_WRAPS: Cell<usize> = const { Cell::new(0) };
+        static FAIL_SPAWN: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) fn reset() {
@@ -450,6 +456,7 @@ pub(crate) mod test_metrics {
         WRAPS.with(|c| c.set(0));
         MATERIALIZED.with(|c| c.set(0));
         HELP_WRAPS.with(|c| c.set(0));
+        FAIL_SPAWN.with(|c| c.set(false));
     }
 
     pub(crate) fn bump_rebuild() {
@@ -466,6 +473,16 @@ pub(crate) mod test_metrics {
 
     pub(crate) fn bump_help_wrap() {
         HELP_WRAPS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Make the next parallel layout spawn report failure, exercising the
+    /// single-threaded fallback without needing a real thread limit.
+    pub(crate) fn fail_next_spawn() {
+        FAIL_SPAWN.with(|c| c.set(true));
+    }
+
+    pub(crate) fn take_spawn_failure() -> bool {
+        FAIL_SPAWN.with(|c| c.replace(false))
     }
 
     pub(crate) fn rebuilds() -> usize {

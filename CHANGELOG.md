@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The row layout index stores each source line's starting row and row count as `u32` instead of `usize`, halving the index to 8 bytes per source line on 64-bit platforms. Counts beyond `u32::MAX` saturate, a limit far past what the viewer can hold in memory.
 - A redraw reuses the terminal size cached from the last query instead of querying it again before every frame.
 - Large documents index and re-measure far faster: plain printable-ASCII lines are counted by division instead of per-grapheme measurement and ASCII bytes inside styled or tab-indented lines skip grapheme segmentation. The row index, scrollbar and scroll bounds stay exact.
+- Row measurement for large documents now runs across the available cores, bounded to a fixed worker count, then chains the per-line counts into display rows in one pass. Tab-indented and other complex lines re-measure several times faster while the index stays exact. Small documents stay single-threaded. A large line count sends an all-plain document to threads because each line is one cheap division. A complex document also switches once its bytes justify the grapheme scan. If a worker cannot start, the pass falls back to one thread.
 - The wrapped-row index reuses its allocation across rebuilds instead of reallocating on every width change.
 
 ### Fixed

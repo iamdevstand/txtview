@@ -4,8 +4,11 @@
 use crate::TxtViewConfig;
 
 use super::TxtView;
-use super::layout::decimals;
-use super::test_metrics::{help_wraps, materialized, rebuilds, reset, wraps};
+use super::layout::{
+    LineLayout, MAX_LAYOUT_WORKERS, PARALLEL_MIN_BYTES_COMPLEX, PARALLEL_MIN_LINES, chain_rows,
+    decimals,
+};
+use super::test_metrics::{fail_next_spawn, help_wraps, materialized, rebuilds, reset, wraps};
 use crate::surface::Gesture;
 
 #[test]
@@ -760,4 +763,164 @@ fn visible_escapes_and_narrow_bytes_stay_complex() {
             "{line:?} must keep the measured row count"
         );
     }
+}
+
+/// A document varied enough to exercise every row-count branch across several
+/// worker slices: plain, empty, styled, tab-indented, OSC8, wide text and long
+/// lines. The line count is not divisible by the worker counts used in tests,
+/// so the shorter trailing chunk is exercised too.
+fn parallel_corpus() -> String {
+    let mut text = String::new();
+    for i in 0..5003 {
+        if i > 0 {
+            text.push('\n');
+        }
+        match i % 7 {
+            0 => {}
+            1 => text.push_str(&"x".repeat(i % 200)),
+            2 => text.push_str("\x1b[32mstyled line\x1b[0m"),
+            3 => text.push_str("\tindented\tline"),
+            4 => text.push_str("\x1b]8;;https://x.dev\x07link\x1b]8;;\x07"),
+            5 => text.push_str("宽字符和 ASCII mixed"),
+            _ => text.push_str("plain ascii line"),
+        }
+    }
+    text
+}
+
+#[test]
+fn parallel_row_layout_matches_sequential() {
+    reset();
+    let text = parallel_corpus();
+    let config = TxtViewConfig {
+        show_help_bar: false,
+        show_scrollbar: false,
+        viewport_width: Some(40),
+        viewport_height: Some(10),
+        ..TxtViewConfig::default()
+    };
+    let v = TxtView::new(&text).with_config(config);
+    let geometry = v.display_geometry.expect("the viewer built a layout");
+    let count = v.line_count();
+
+    let mut sequential = vec![
+        LineLayout {
+            first_row: 0,
+            rows: 0
+        };
+        count
+    ];
+    v.fill_rows(geometry, &mut sequential, 1);
+    chain_rows(&mut sequential);
+
+    for workers in [2, 3, 7, 8, 16] {
+        let mut parallel = vec![
+            LineLayout {
+                first_row: 0,
+                rows: 0
+            };
+            count
+        ];
+        v.fill_rows(geometry, &mut parallel, workers);
+        chain_rows(&mut parallel);
+        assert_eq!(
+            parallel, sequential,
+            "{workers} workers must produce the same row index"
+        );
+    }
+}
+
+#[test]
+fn fill_rows_falls_back_when_a_worker_cannot_start() {
+    reset();
+    let text = parallel_corpus();
+    let config = TxtViewConfig {
+        show_help_bar: false,
+        show_scrollbar: false,
+        viewport_width: Some(40),
+        viewport_height: Some(10),
+        ..TxtViewConfig::default()
+    };
+    let v = TxtView::new(&text).with_config(config);
+    let geometry = v.display_geometry.expect("the viewer built a layout");
+    let count = v.line_count();
+
+    let mut expected = vec![
+        LineLayout {
+            first_row: 0,
+            rows: 0
+        };
+        count
+    ];
+    v.fill_rows(geometry, &mut expected, 1);
+    chain_rows(&mut expected);
+
+    let mut fallback = vec![
+        LineLayout {
+            first_row: 0,
+            rows: 0
+        };
+        count
+    ];
+    fail_next_spawn();
+    v.fill_rows(geometry, &mut fallback, 8);
+    chain_rows(&mut fallback);
+    assert_eq!(
+        fallback, expected,
+        "a worker that cannot start must fall back to one thread"
+    );
+}
+
+#[test]
+fn layout_workers_gates_small_documents_and_caps() {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let capped = |lines: usize| cores.min(MAX_LAYOUT_WORKERS).min(lines);
+
+    // Fewer than two lines always stays sequential, whatever the sizes.
+    assert_eq!(TxtView::workers_for(0, 0, true), 1);
+    assert_eq!(TxtView::workers_for(usize::MAX, 1, true), 1);
+
+    // An all-plain document is gated by line count, so byte size is ignored at
+    // both ends: a huge few-line document stays sequential and a short-line
+    // document parallelizes once it has enough lines.
+    assert_eq!(
+        TxtView::workers_for(usize::MAX, PARALLEL_MIN_LINES - 1, true),
+        1
+    );
+    assert_eq!(
+        TxtView::workers_for(0, PARALLEL_MIN_LINES, true),
+        capped(PARALLEL_MIN_LINES)
+    );
+
+    // A complex document also crosses the byte gate, even with few lines.
+    assert_eq!(
+        TxtView::workers_for(PARALLEL_MIN_BYTES_COMPLEX, 2, false),
+        capped(2)
+    );
+    // Below both gates it stays sequential.
+    assert_eq!(
+        TxtView::workers_for(
+            PARALLEL_MIN_BYTES_COMPLEX - 1,
+            PARALLEL_MIN_LINES - 1,
+            false
+        ),
+        1
+    );
+    // The line floor applies to complex documents too, even below the byte gate.
+    assert_eq!(
+        TxtView::workers_for(PARALLEL_MIN_BYTES_COMPLEX - 1, PARALLEL_MIN_LINES, false),
+        cores.min(MAX_LAYOUT_WORKERS)
+    );
+
+    // The fixed cap holds even for an enormous line count.
+    assert_eq!(
+        TxtView::workers_for(PARALLEL_MIN_BYTES_COMPLEX, usize::MAX, false),
+        cores.min(MAX_LAYOUT_WORKERS)
+    );
+
+    // `layout_workers` forwards the document's own size and classification.
+    let small = viewer("x", 80);
+    assert!(small.all_plain, "a printable line is on the plain path");
+    assert_eq!(small.layout_workers(0), 1);
+    assert_eq!(small.layout_workers(1), 1);
 }
