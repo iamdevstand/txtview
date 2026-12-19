@@ -13,6 +13,37 @@ use super::sgr::SgrState;
 /// Columns between tab stops.
 const TAB_WIDTH: usize = 8;
 
+// Test-only count of `measure_piece` calls, so a test can prove a run of
+// printable ASCII is consumed in bulk instead of one measured piece per byte,
+// and of the bytes the bulk run scan walks, so a test can prove the scan stays
+// linear in the line length across wraps. Every test runs on its own thread,
+// so the thread-local counters are exact.
+#[cfg(test)]
+thread_local! {
+    static MEASURED_PIECES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BULK_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_measured_pieces() {
+    MEASURED_PIECES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn measured_pieces() -> usize {
+    MEASURED_PIECES.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_bulk_scanned() {
+    BULK_SCANNED.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn bulk_scanned() -> usize {
+    BULK_SCANNED.with(|c| c.get())
+}
+
 /// The terminal columns a grapheme cluster starting at column `col` occupies,
 /// measured the way the wrapper lays rows out: a tab advances to its next
 /// 8-column stop, a control character takes its caret notation width, and
@@ -50,6 +81,8 @@ fn measure_piece<'a>(
     col: usize,
     materialize: bool,
 ) -> (Cow<'a, str>, usize, bool, usize, Option<&'a str>) {
+    #[cfg(test)]
+    MEASURED_PIECES.with(|c| c.set(c.get() + 1));
     if bytes[i] == 0x1b {
         let (end, kind) = parse_escape(bytes, i);
         let seq = &line[i..end];
@@ -262,6 +295,31 @@ impl<'a> WrappedLine<'a> {
                         self.exhausted = true;
                         return true;
                     }
+                    // A run of printable ASCII is one column per byte and
+                    // carries no styling, so it neither wraps differently than
+                    // a division nor needs to go through `measure_piece` one
+                    // byte at a time. Consuming the whole run at once keeps a
+                    // tab (or any other non-ASCII piece) from taxing the text
+                    // around it with per-grapheme work: only the sparse pieces
+                    // between runs are measured. The run is capped to the
+                    // columns left in this row, so across the rows of a long
+                    // line the total scanned is the line's bytes, never more.
+                    if matches!(self.bytes[self.i], 0x20..=0x7e) {
+                        let room = self.width.saturating_sub(visible_width);
+                        if room > 0 {
+                            let limit = self.i.saturating_add(room).min(self.bytes.len());
+                            let end = ascii_run_end(self.bytes, self.i, limit);
+                            if end > self.i {
+                                if let Some(out) = &mut out {
+                                    out.push_str(&self.line[self.i..end]);
+                                }
+                                visible_width += end - self.i;
+                                row_started = true;
+                                self.i = end;
+                                continue;
+                            }
+                        }
+                    }
                     let (piece, piece_width, is_tab, next, sgr) = measure_piece(
                         self.line,
                         self.bytes,
@@ -366,6 +424,36 @@ pub(crate) fn wrap_line_ansi_count(line: &str, width: usize, start_col: usize) -
     WrappedLine::counting(line, width, start_col)
         .count_rows()
         .max(1)
+}
+
+/// The index just past the run of printable ASCII starting at `i`. It stops at
+/// `cap` and returns `i` when `i` does not index a printable byte. Capping the
+/// scan to the columns left in the current row keeps a long line's scan linear.
+/// A row never looks past where the next row starts. A byte the row stops on is
+/// scanned again only if the stop left it adjacent to a non-ASCII byte.
+///
+/// A printable byte directly before a non-ASCII byte is left to the piece
+/// measurer. It may be the base of a keycap, VS16 emoji or combining-mark
+/// cluster (`#`, `1`, `e`, ...) that segments differently than a standalone
+/// byte. The measurer handles it exactly as the per-piece path always did.
+/// The check holds at a capped stop too. A non-ASCII byte at `cap` sends the
+/// last printable byte to the measurer. A printable one means the run continues
+/// on the next row. A tab or escape ends the run without grapheme joining.
+fn ascii_run_end(bytes: &[u8], i: usize, cap: usize) -> usize {
+    if !matches!(bytes[i], 0x20..=0x7e) {
+        return i;
+    }
+    let mut end = i;
+    while end < cap && matches!(bytes[end], 0x20..=0x7e) {
+        end += 1;
+    }
+    #[cfg(test)]
+    BULK_SCANNED.with(|c| c.set(c.get() + (end - i)));
+    if end < bytes.len() && bytes[end] >= 0x80 {
+        end.saturating_sub(1)
+    } else {
+        end
+    }
 }
 
 /// Visual width of a grapheme cluster. Emoji-presentation sequences carry the
@@ -859,6 +947,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_tab_does_not_measure_the_text_around_it_per_byte() {
+        // The bulk ASCII-run path must consume printable text in one piece, so
+        // a tab (or any other non-ASCII piece) only taxes the sparse pieces
+        // between runs. Assert the measured-piece count stays far below the
+        // byte count for the three shapes a tab can take: leading, trailing
+        // and embedded.
+        const BODY: usize = 1_000;
+        let body = "x".repeat(BODY);
+        let cases = [
+            format!("\t{body}"),
+            format!("{body}\t"),
+            format!("{}a\t{}b", "x".repeat(BODY / 2), "y".repeat(BODY / 2)),
+        ];
+        for line in cases {
+            reset_measured_pieces();
+            let counted = wrap_line_ansi_count(&line, 40, 0);
+            let built = wrap_line_ansi(&line, 40, 0);
+            assert_eq!(counted, built.len(), "count must equal build for {line:?}");
+            let pieces = measured_pieces();
+            assert!(
+                pieces < BODY / 4,
+                "a tab in a {BODY}-byte line measured {pieces} pieces; the ASCII \
+                 runs must be consumed in bulk, not per byte"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_ascii_run_stays_linear_across_wraps() {
+        // The run scan must stop at the columns left in the row, not at the
+        // run's end: `n` bytes across `n / width` rows scan about `n` bytes
+        // total, never `n` bytes per row.
+        const BODY: usize = 100_000;
+        const WIDTH: usize = 40;
+        let line = "x".repeat(BODY);
+        let expected = BODY / WIDTH;
+        assert_eq!(wrap_line_ansi_count(&line, WIDTH, 0), expected);
+        reset_bulk_scanned();
+        let built = wrap_line_ansi(&line, WIDTH, 0);
+        assert_eq!(built.len(), expected);
+        let scanned = bulk_scanned();
+        assert!(
+            scanned <= BODY + expected,
+            "a {BODY}-byte run scanned {scanned} bytes at width {WIDTH}; the \
+             bulk scan must stay linear in the line, not rescan the run on \
+             every row"
+        );
+    }
+
+    #[test]
+    fn a_printed_run_keeps_the_scan_boundaries_exact() {
+        // The bulk path must produce the same rows the per-piece path would:
+        // a long run that crosses wrap boundaries and ends on a tab, across
+        // widths and prefixes.
+        for body in [0usize, 1, 7, 8, 9, 39, 40, 41, 200] {
+            let line = format!("{}a\t{}b", "x".repeat(body), "y".repeat(body));
+            for width in 1..=12 {
+                for start_col in [0, 2, 7] {
+                    let counted = wrap_line_ansi_count(&line, width, start_col);
+                    let built = wrap_line_ansi(&line, width, start_col);
+                    assert_eq!(
+                        counted,
+                        built.len(),
+                        "count/build disagree for {line:?} width {width} start {start_col}"
+                    );
+                    for (k, expected) in built.iter().enumerate() {
+                        let mut scan = WrappedLine::new(&line, width, start_col);
+                        assert_eq!(scan.skip_to(k), k);
+                        let mut row = String::new();
+                        assert!(scan.next(&mut row));
+                        assert_eq!(
+                            &row, expected,
+                            "row {k} drifted for {line:?} width {width} start {start_col}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_stops_before_a_grapheme_that_borrows_an_ascii_base() {
+        // A printable ASCII byte is not always its own cluster: it can be the
+        // base of a combining mark, a VS16 emoji or a keycap. The bulk path
+        // must leave that byte to the segmenter so the cluster stays whole,
+        // even when the byte sits in the middle of a longer ASCII run.
+        assert_eq!(
+            wrap_line_ansi("xxxxe\u{301}xxxx", 20, 0),
+            vec!["xxxxe\u{301}xxxx"]
+        );
+        assert_eq!(
+            wrap_line_ansi("xxxx1\u{fe0f}\u{20e3}xxxx", 20, 0),
+            vec!["xxxx1\u{fe0f}\u{20e3}xxxx"]
+        );
+        assert_eq!(
+            wrap_line_ansi("abcde\u{301}f", 5, 0),
+            vec!["abcde\u{301}", "f"],
+            "a cluster that fills the row must not be split by the run fast path"
+        );
     }
 
     #[test]
