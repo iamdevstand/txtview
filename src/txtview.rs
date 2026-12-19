@@ -1,3 +1,4 @@
+mod index;
 mod layout;
 #[cfg(test)]
 mod layout_tests;
@@ -11,6 +12,7 @@ use std::fmt;
 use crate::TxtViewConfig;
 
 use crossterm::terminal;
+use index::{index_lines, line_slice};
 use layout::{LayoutGeometry, LineLayout};
 
 /// A terminal text viewer.
@@ -195,21 +197,7 @@ impl TxtView {
     /// identically to how `str::lines()` split it. There is no per-line
     /// allocation, callers that need one can copy the slice themselves.
     fn line(&self, i: usize) -> &str {
-        let start = self.line_starts[i];
-        let raw_end = self
-            .line_starts
-            .get(i + 1)
-            .copied()
-            .unwrap_or(self.text.len());
-        let bytes = self.text.as_bytes();
-        let mut end = raw_end;
-        if end > start && bytes[end - 1] == b'\n' {
-            end -= 1;
-            if end > start && bytes[end - 1] == b'\r' {
-                end -= 1;
-            }
-        }
-        &self.text[start..end]
+        line_slice(&self.text, self.text.as_bytes(), &self.line_starts, i)
     }
 
     /// Returns a reference to the current configuration of this [`TxtView`].
@@ -283,106 +271,6 @@ impl AsRef<str> for TxtView {
     /// ```
     fn as_ref(&self) -> &str {
         &self.text
-    }
-}
-
-/// A source line's start offset, whether it lines up with the O(1) division
-/// fast path and the optional per-line visible widths that fast path needs.
-struct LineIndex {
-    starts: Vec<usize>,
-    plain: Vec<bool>,
-    widths: Option<Vec<u32>>,
-}
-
-/// Record one line's classification into the parallel `plain` / `widths` vecs.
-///
-/// A plain line pushes its visible width (equal to its byte length for pure
-/// ASCII, smaller when it contains zero-width escapes). A complex line pushes
-/// `false` plus a placeholder width it never reads. Widths are only collected
-/// when the document contains an escape byte, so a pure-ASCII document keeps
-/// them implicit and allocates nothing.
-fn push_classified(
-    line: &str,
-    plain: &mut Vec<bool>,
-    widths: &mut Vec<u32>,
-    collect_widths: bool,
-    has_escaped_plain: &mut bool,
-) {
-    match crate::text::plain_visible_width(line) {
-        Some((width, has_escapes)) => {
-            plain.push(true);
-            if collect_widths {
-                widths.push(u32::try_from(width).unwrap_or(u32::MAX));
-            }
-            *has_escaped_plain |= has_escapes;
-        }
-        None => {
-            plain.push(false);
-            if collect_widths {
-                widths.push(0);
-            }
-        }
-    }
-}
-
-/// Byte offsets of each line's content, its division-fast-path flag and (when
-/// needed) its visible width, matching `str::lines()`.
-///
-/// Each `\n` ends the line that precedes it, a segment after the last newline
-/// is a line only when the text does not end with one (the trailing
-/// terminator is final, `""` has no lines at all). The `\n` and any `\r`
-/// before it stay outside the line and are stripped by [`TxtView::line`].
-///
-/// The width vec is kept only when a plain line contains zero-width escapes.
-/// Otherwise every plain line's width is its byte length and storing it would
-/// be redundant.
-fn index_lines(text: &str) -> LineIndex {
-    let bytes = text.as_bytes();
-    // Widths are only needed when the document contains an escape byte. A
-    // pure-ASCII document keeps each plain line's width implicit (its byte
-    // length) and allocates nothing for the per-line widths.
-    let collect_widths = bytes.contains(&0x1b);
-    let mut starts = Vec::new();
-    let mut plain = Vec::new();
-    let mut widths = Vec::new();
-    let mut has_escaped_plain = false;
-    let mut start = 0;
-    for (i, &byte) in bytes.iter().enumerate() {
-        if byte == b'\n' {
-            starts.push(start);
-            // `line()` strips the `\n` and a `\r` directly before it, so a
-            // CRLF terminator does not make the line complex
-            let end = if i > start && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            push_classified(
-                &text[start..end],
-                &mut plain,
-                &mut widths,
-                collect_widths,
-                &mut has_escaped_plain,
-            );
-            start = i + 1;
-        }
-    }
-    if !bytes.is_empty() && bytes[bytes.len() - 1] != b'\n' {
-        starts.push(start);
-        // The final unterminated line keeps a trailing `\r`, exactly as
-        // `line()` does, so it is classified as complex
-        push_classified(
-            &text[start..],
-            &mut plain,
-            &mut widths,
-            collect_widths,
-            &mut has_escaped_plain,
-        );
-    }
-    LineIndex {
-        starts,
-        plain,
-        widths: has_escaped_plain.then_some(widths),
     }
 }
 
