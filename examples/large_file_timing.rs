@@ -2,9 +2,10 @@
 //!
 //! Run with `cargo run --release --example large_file_timing [path]`.
 //!
-//! With no argument it builds three 641k x 186 corpora (plain printable ASCII,
-//! styled ASCII, and tab-indented) and prints construction and width-change
-//! relayout timings for each. An optional path benchmarks a real file instead.
+//! With no argument it builds five 641k x 186 corpora (plain printable ASCII,
+//! styled ASCII, tab-indented, wide Unicode and styled-plus-tab) and prints
+//! construction and width-change relayout timings for each. An optional path
+//! benchmarks a real file instead.
 //! Nothing here asserts on timing: it is a manual guard against layout
 //! regressions, not a CI test. The relayout timings assume a terminal wider
 //! than 40 columns so the two configured widths stay distinct; the headless
@@ -31,6 +32,8 @@ fn main() -> std::io::Result<()> {
     bench("plain ASCII", plain_corpus(LINES, WIDTH));
     bench("styled ASCII", styled_corpus(LINES, WIDTH));
     bench("tab-indented", tabbed_corpus(LINES, WIDTH));
+    bench("wide Unicode", unicode_corpus(LINES, WIDTH));
+    bench("styled + tab", styled_tabbed_corpus(LINES, WIDTH));
     Ok(())
 }
 
@@ -116,6 +119,44 @@ fn tabbed_corpus(lines: usize, width: usize) -> String {
         for col in 0..body {
             text.push(printable(line, col));
         }
+    }
+    text
+}
+
+fn unicode_corpus(lines: usize, width: usize) -> String {
+    // A CJK-dominant document: every glyph is two columns. Each line is a run
+    // of distinct CJK characters, which the facet profile folds into a single
+    // two-column run, so relayout is a division per line instead of a full
+    // grapheme scan.
+    const CJK: [char; 8] = ['中', '文', '字', '符', '测', '试', '文', '本'];
+    let per_line = (width / 2).max(1);
+    let mut text = String::with_capacity(lines * (per_line * 3 + 1));
+    for line in 0..lines {
+        if line > 0 {
+            text.push('\n');
+        }
+        for col in 0..per_line {
+            text.push(CJK[(line + col) % CJK.len()]);
+        }
+    }
+    text
+}
+
+fn styled_tabbed_corpus(lines: usize, width: usize) -> String {
+    // A styled, tab-indented line: an SGR color plus a leading tab keeps it off
+    // both the plain and the tab-only fast paths, exercising the facet profile
+    // on a line that mixes zero-width escapes with a tab.
+    let body = width.saturating_sub(1);
+    let mut text = String::with_capacity(lines * (body + 14));
+    for line in 0..lines {
+        if line > 0 {
+            text.push('\n');
+        }
+        text.push_str("\x1b[32m\t");
+        for col in 0..body {
+            text.push(printable(line, col));
+        }
+        text.push_str("\x1b[0m");
     }
     text
 }
