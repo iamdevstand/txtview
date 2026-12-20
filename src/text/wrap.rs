@@ -466,13 +466,24 @@ fn ascii_run_end(bytes: &[u8], i: usize, cap: usize) -> usize {
 /// Consecutive pieces of equal width collapse into one run, consecutive tabs
 /// collapse into one tab facet, and a zero after each over-wide piece folds into
 /// that run as a zero-tail marker. Returns `false` when the line needs more than
-/// `max_facets` entries or has a piece width that no `u32` fits. The caller can
+/// `max_facets` entries. It also returns `false` when it would measure more
+/// than `max_pieces` pieces or has a width that no `u32` fits. The caller can
 /// leave that one line on the measured scan instead of growing the profile
 /// without bound.
-pub(crate) fn collect_facets(line: &str, out: &mut Vec<Facet>, max_facets: usize) -> bool {
+pub(crate) fn collect_facets(
+    line: &str,
+    out: &mut Vec<Facet>,
+    max_facets: usize,
+    max_pieces: usize,
+) -> bool {
     let bytes = line.as_bytes();
     let mut i = 0;
+    let mut pieces = 0;
     while i < bytes.len() {
+        if pieces == max_pieces {
+            return false;
+        }
+        pieces += 1;
         // A run of printable ASCII is one column per byte, so it folds into a
         // single width-1 facet of `run` pieces without measuring each byte.
         let end = ascii_run_end(bytes, i, bytes.len());
@@ -613,6 +624,12 @@ mod tests {
     fn csi_ending_in_multibyte_keeps_the_char() {
         assert_eq!(wrap_line_ansi("\x1b[中", 20, 0), vec!["^[[中"]);
         assert_eq!(wrap_line_ansi("\x1b[31中x", 20, 0), vec!["^[[31中x"]);
+    }
+
+    #[test]
+    fn facet_collection_stops_at_the_piece_budget() {
+        let mut facets = Vec::new();
+        assert!(!collect_facets("x中x中x中", &mut facets, usize::MAX, 2));
     }
 
     #[test]

@@ -934,7 +934,7 @@ fn layout_workers_gates_small_documents_and_caps() {
 fn facets_of(line: &str) -> Vec<Facet> {
     let mut facets = Vec::new();
     assert!(
-        collect_facets(line, &mut facets, usize::MAX),
+        collect_facets(line, &mut facets, usize::MAX, usize::MAX),
         "the fixture line must profile within an unbounded cap: {line:?}"
     );
     facets
