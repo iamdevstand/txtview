@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A `large_file_timing` example benchmarks construction and width-relayout cost on synthetic large corpora (plain ASCII, styled ASCII, tab-indented) or a real file, as a manual guard against layout regressions.
+- A `large_file_timing` example benchmarks construction and width-relayout cost on synthetic large corpora (plain ASCII, styled ASCII, tab-indented, wide Unicode and styled-plus-tab) or a real file, as a manual guard against layout regressions.
 
 ### Changed
 
@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Row measurement for large documents now runs across the available cores, bounded to a fixed worker count, then chains the per-line counts into display rows in one pass. Tab-indented and other complex lines re-measure several times faster while the index stays exact. Small documents stay single-threaded. A large line count sends an all-plain document to threads because each line is one cheap division. A complex document also switches once its bytes justify the grapheme scan. If a worker cannot start, the pass falls back to one thread.
 - Complex lines now keep a compact per-line wrap-facet profile at construction. Width changes count rows from those facets instead of running a full wrap scan for every complex line. Facet profiles fold printable runs, tabs and zero-width tails. Lines that need too many facets or pieces stay on the measured scan so row counts stay exact and profile memory stays bounded.
 - Facet profile construction is now bounded by explicit budgets. A line needing more than 1024 pieces, more than 256 facets, more than 8192 failed scans or more than 8192 cap misses stays on the measured scan. Worker groups get exact shares of the facet, failure and cap-miss budgets with a single-thread fallback.
+- Wide Unicode lines are profiled in bulk when they contain runs of verified standalone two-column characters, such as CJK ideographs, kana, Hangul syllables and fullwidth forms. Construction skips per-character grapheme segmentation for those runs while escape, combining-mark, emoji and other join boundaries stay on the measured path, so wrap counts remain exact.
 - The wrapped-row index reuses its allocation across rebuilds instead of reallocating on every width change.
 
 ### Fixed

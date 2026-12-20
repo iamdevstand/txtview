@@ -457,11 +457,71 @@ fn ascii_run_end(bytes: &[u8], i: usize, cap: usize) -> usize {
     }
 }
 
+fn is_bulk_wide_char(c: char) -> bool {
+    matches!(c,
+        '\u{2329}'..='\u{232a}'
+        | '\u{3000}'..='\u{3003}'
+        | '\u{3005}'
+        | '\u{3007}'
+        | '\u{3008}'..='\u{3011}'
+        | '\u{3014}'..='\u{301f}'
+        | '\u{3021}'..='\u{3029}'
+        | '\u{3030}'
+        | '\u{303d}'
+        | '\u{3041}'..='\u{3096}'
+        | '\u{309d}'..='\u{30ff}'
+        | '\u{3105}'..='\u{312f}'
+        | '\u{3190}'..='\u{319f}'
+        | '\u{31a0}'..='\u{31bf}'
+        | '\u{31f0}'..='\u{31ff}'
+        | '\u{3300}'..='\u{33ff}'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{a000}'..='\u{a48c}'
+        | '\u{a490}'..='\u{a4c6}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{fe10}'..='\u{fe19}'
+        | '\u{fe30}'..='\u{fe52}'
+        | '\u{fe54}'..='\u{fe66}'
+        | '\u{ff01}'..='\u{ff60}'
+        | '\u{ffe0}'..='\u{ffe6}'
+        | '\u{20000}'..='\u{2fa1f}'
+    )
+}
+
+fn wide_run_end(line: &str, i: usize) -> Option<(usize, usize)> {
+    let mut end = i;
+    let mut count = 0;
+    for (offset, c) in line[i..].char_indices() {
+        if !is_bulk_wide_char(c) {
+            break;
+        }
+        end = i + offset + c.len_utf8();
+        count += 1;
+    }
+    #[cfg(test)]
+    BULK_SCANNED.with(|c| c.set(c.get() + (end - i)));
+    if count == 0 {
+        return None;
+    }
+    if end < line.len() {
+        let last = line[..end].chars().next_back()?;
+        end -= last.len_utf8();
+        count -= 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((end, count))
+}
+
 /// Build the wrap-facet profile of `line` into `out` (appending, so the caller
 /// passes a cleared scratch buffer), keeping only the zero-width pieces that can
 /// force a wrap.
 ///
-/// Each piece is measured with [`measure_piece`], the same function the
+/// Runs of printable ASCII and standalone wide glyphs are consumed in bulk.
+/// Every other piece is measured with [`measure_piece`], the same function the
 /// builder uses, so the resulting facets wrap exactly like the built rows.
 /// Consecutive pieces of equal width collapse into one run, consecutive tabs
 /// collapse into one tab facet, and a zero after each over-wide piece folds into
@@ -496,6 +556,17 @@ pub(crate) fn collect_facets(
                 return false;
             }
             i = end;
+            continue;
+        }
+        if let Some((wide_end, wide_count)) = wide_run_end(line, i) {
+            let count = match u32::try_from(wide_count) {
+                Ok(count) => count,
+                Err(_) => return false,
+            };
+            if !push_facet(out, 2, count, false, max_facets) {
+                return false;
+            }
+            i = wide_end;
             continue;
         }
         let (_, width, is_tab, next, _) = measure_piece(line, bytes, i, 0, false);
@@ -630,6 +701,92 @@ mod tests {
     fn facet_collection_stops_at_the_piece_budget() {
         let mut facets = Vec::new();
         assert!(!collect_facets("x中x中x中", &mut facets, usize::MAX, 2));
+    }
+
+    #[test]
+    fn bulk_wide_chars_are_single_two_column_graphemes() {
+        let accepted: Vec<char> = (0..=0x10ffff)
+            .filter_map(char::from_u32)
+            .filter(|c| is_bulk_wide_char(*c))
+            .collect();
+        assert!(!accepted.is_empty());
+
+        let mut representatives = Vec::new();
+        let mut start = 0;
+        while start < accepted.len() {
+            let first = accepted[start];
+            let mut end = start;
+            while end + 1 < accepted.len()
+                && u32::from(accepted[end + 1]) == u32::from(accepted[end]) + 1
+            {
+                end += 1;
+            }
+            representatives.push(first);
+            if end != start {
+                representatives.push(accepted[end]);
+            }
+            start = end + 1;
+        }
+
+        for c in accepted {
+            let one = c.to_string();
+            assert_eq!(display_width(&one), 2, "{c:?} must be two columns");
+            assert_eq!(one.graphemes(true).count(), 1, "{c:?} must be one grapheme");
+            for other in &representatives {
+                let joined = format!("{c}{other}");
+                assert_eq!(
+                    joined.graphemes(true).count(),
+                    2,
+                    "{c:?} must not join {other:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_run_scan_is_bulk_and_leaves_join_boundaries() {
+        let line = "中文测试文本";
+        reset_bulk_scanned();
+        let (end, count) = wide_run_end(line, 0).expect("a pure wide run");
+        assert_eq!(end, line.len());
+        assert_eq!(count, 6);
+        assert_eq!(bulk_scanned(), line.len());
+
+        let line = "中文abc";
+        let (end, count) = wide_run_end(line, 0).expect("a wide prefix");
+        assert_eq!(end, 3);
+        assert_eq!(count, 1);
+
+        let line = "中文\u{301}字";
+        let (end, count) = wide_run_end(line, 0).expect("a wide prefix before a mark");
+        assert_eq!(end, 3);
+        assert_eq!(count, 1);
+
+        let line = "中\u{fe0f}文";
+        assert!(wide_run_end(line, 0).is_none());
+
+        let line = "中\u{200d}文";
+        assert!(wide_run_end(line, 0).is_none());
+
+        let line = "中文\x1b[31m字";
+        let (end, count) = wide_run_end(line, 0).expect("a wide prefix before an escape");
+        assert_eq!(end, 3);
+        assert_eq!(count, 1);
+
+        assert!(wide_run_end("🎉🎉", 0).is_none());
+        assert!(wide_run_end("🇺🇸🇺🇸", 0).is_none());
+    }
+
+    #[test]
+    fn wide_run_collection_matches_measurements_in_bulk() {
+        let line = "中".repeat(200);
+        let mut facets = Vec::new();
+        reset_measured_pieces();
+        reset_bulk_scanned();
+        assert!(collect_facets(&line, &mut facets, usize::MAX, 1));
+        assert_eq!(facets, vec![Facet::new(2, 200, false)]);
+        assert_eq!(measured_pieces(), 0);
+        assert_eq!(bulk_scanned(), line.len());
     }
 
     #[test]

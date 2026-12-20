@@ -966,6 +966,11 @@ fn faceted_rows_match_the_measured_scan() {
         "\x1b]0;longtitle\x07body",
         "中\tx",
         "a中b",
+        "中文\u{301}字",
+        "中文\u{fe0f}字",
+        "中文\x1b[0m字",
+        "中文\t字",
+        "中文🎉字",
         "\x1b[31ma\tb\x1b[0m",
         "🎉\t🎉",
         // Zero-width pieces that can force a wrap: a leading SGR before an
