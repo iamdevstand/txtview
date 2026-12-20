@@ -20,12 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A redraw reuses the terminal size cached from the last query instead of querying it again before every frame.
 - Large documents index and re-measure far faster: plain printable-ASCII lines are counted by division instead of per-grapheme measurement and ASCII bytes inside styled or tab-indented lines skip grapheme segmentation. The row index, scrollbar and scroll bounds stay exact.
 - Row measurement for large documents now runs across the available cores, bounded to a fixed worker count, then chains the per-line counts into display rows in one pass. Tab-indented and other complex lines re-measure several times faster while the index stays exact. Small documents stay single-threaded. A large line count sends an all-plain document to threads because each line is one cheap division. A complex document also switches once its bytes justify the grapheme scan. If a worker cannot start, the pass falls back to one thread.
+- Complex lines now keep a compact per-line wrap-facet profile at construction. Width changes count rows from those facets instead of running a full wrap scan for every complex line. Facet profiles fold printable runs, tabs and zero-width tails. Lines that need too many facets or pieces stay on the measured scan so row counts stay exact and profile memory stays bounded.
+- Facet profile construction is now bounded by explicit budgets. A line needing more than 1024 pieces, more than 256 facets, more than 8192 failed scans or more than 8192 cap misses stays on the measured scan. Worker groups get exact shares of the facet, failure and cap-miss budgets with a single-thread fallback.
 - The wrapped-row index reuses its allocation across rebuilds instead of reallocating on every width change.
 
 ### Fixed
 
 - Plain `G` (no modifier) jumps to the end, so the binding works as documented. It previously required Shift.
 - The help bar renders its rows through the same tab-safe write layer as the content, so a tab in the help text expands to spaces instead of advancing the terminal past unpainted cells.
+- The bulk printable-ASCII run scan in the row scan stops at the columns left in the current row instead of walking to the run's end, so a long line scanned for many rows (minified JS, huge log lines) costs linear in the line's bytes instead of rescanning the whole run on every row.
 
 ## [0.1.4] - 2026-10-11
 
