@@ -10,6 +10,7 @@ use super::layout::{
 };
 use super::test_metrics::{fail_next_spawn, help_wraps, materialized, rebuilds, reset, wraps};
 use crate::surface::Gesture;
+use crate::text::{Facet, collect_facets, faceted_rows};
 
 #[test]
 fn decimals_matches_to_string_len() {
@@ -663,10 +664,14 @@ fn plain_lines_are_classified_and_counted_by_division() {
 }
 
 #[test]
-fn complex_lines_keep_the_measured_path() {
-    for line in ["a\tb", "a\x1bb", "a中b", "a\rb", "e\u{301}x"] {
+fn complex_lines_are_profiled_and_match_the_measured_count() {
+    for line in ["a\x1bb", "a中b", "a\rb", "e\u{301}x"] {
         let v = viewer(line, 10);
         assert!(!v.plain_lines[0], "{line:?} must classify as complex");
+        assert!(
+            v.facet_profile.is_some(),
+            "{line:?} must have a facet profile"
+        );
         assert_eq!(
             v.display_len(),
             crate::text::wrap_line_ansi_count(line, 10, 0),
@@ -920,7 +925,221 @@ fn layout_workers_gates_small_documents_and_caps() {
 
     // `layout_workers` forwards the document's own size and classification.
     let small = viewer("x", 80);
-    assert!(small.all_plain, "a printable line is on the plain path");
+    assert!(small.all_cheap, "a printable line is on the plain path");
     assert_eq!(small.layout_workers(0), 1);
     assert_eq!(small.layout_workers(1), 1);
+}
+
+/// The facet profile of `line`, as the viewer stores it.
+fn facets_of(line: &str) -> Vec<Facet> {
+    let mut facets = Vec::new();
+    assert!(
+        collect_facets(line, &mut facets, usize::MAX),
+        "the fixture line must profile within an unbounded cap: {line:?}"
+    );
+    facets
+}
+
+#[test]
+fn faceted_rows_match_the_measured_scan() {
+    // The faceted count must equal the per-piece measured scan for every kind
+    // of complex line the profile accepts, across widths and prefix columns.
+    // This is the invariant the profile's division relies on, so it is checked
+    // for tabs, wide text, combining clusters, control bytes, visible escapes
+    // and the mixes of them, including rows narrower than a wide piece.
+    let mut lines: Vec<String> = [
+        "abc",
+        "a\tb",
+        "\t",
+        "\t\tx",
+        "abcdefgh\tx",
+        "ab\tcd",
+        "abc\tdef",
+        "a\r\nb",
+        "一二三四五六七八九十",
+        "🎉🏽👍🇺🇸abc",
+        "e\u{301}x",
+        "a\x07b\x08c\x7fd",
+        "a\u{9b}2Jb\u{85}",
+        "\x1b[2Aab",
+        "\x1b",
+        "\x1b]0;longtitle\x07body",
+        "中\tx",
+        "a中b",
+        "\x1b[31ma\tb\x1b[0m",
+        "🎉\t🎉",
+        // Zero-width pieces that can force a wrap: a leading SGR before an
+        // over-wide piece, a leading SGR before a tab, a zero-width between two
+        // over-wide pieces and a leading SGR before a long run.
+        "\x1b[31m中",
+        "\x1b[32m\tx",
+        "中\x1b[0m中",
+        "\x1b[31m🎉\x1b[0m🎉",
+        "x\x1b[31my",
+        "\x1b[31m\t",
+        "中\x1b[0m",
+        "\x1b[31m中\x1b[0m",
+        "\x1b[31m中\x1b[0m中\x1b[0m",
+        "\x1b[31m🎉\x1b[0m🎉\x1b[31m🎉\x1b[0m",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    // Long runs exercise the division and leftover-top-up math across many
+    // rows: a wide run (one column per piece), a uniform wide-glyph run, a
+    // narrow/wide transition, many merged tabs and long emoji runs.
+    lines.push(format!("{}a\t{}b", "x".repeat(200), "y".repeat(200)));
+    lines.push("中".repeat(200));
+    lines.push(format!("{}中{}", "x".repeat(50), "中".repeat(50)));
+    lines.push("\t".repeat(40));
+    lines.push("🎉".repeat(50));
+    lines.push(format!("\x1b[31m{}", "y".repeat(200)));
+    lines.push("\x1b[31m中\x1b[0m".repeat(super::index::MAX_FACETS_PER_LINE + 5));
+    for line in &lines {
+        let line = line.as_str();
+        let facets = facets_of(line);
+        assert!(!facets.is_empty(), "a complex line must profile: {line:?}");
+        for width in 1..=16 {
+            for start_col in [0, 1, 2, 7, 8, 9, 13] {
+                let measured = crate::text::wrap_line_ansi_count(line, width, start_col);
+                let profiled = faceted_rows(&facets, width, start_col);
+                assert_eq!(
+                    profiled, measured,
+                    "faceted count {profiled} != measured {measured} for {line:?} \
+                     width {width} start {start_col}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn styled_wide_runs_collapse_into_one_facet() {
+    let pieces = super::index::MAX_FACETS_PER_LINE + 5;
+    let line = "\x1b[31m中\x1b[0m".repeat(pieces);
+    let facets = facets_of(&line);
+    assert_eq!(
+        facets.len(),
+        2,
+        "a styled wide run must stay under the per-line cap"
+    );
+    assert!(!facets[0].has_zero_tail());
+    assert!(facets[1].has_zero_tail());
+    assert_eq!(
+        facets[1].piece_count(),
+        u32::try_from(pieces).expect("the fixture fits in u32")
+    );
+    let v = viewer(&line, 1);
+    assert!(
+        v.facet_profile.is_some(),
+        "a collapsed styled wide run must be profiled"
+    );
+    assert_eq!(
+        v.display_len(),
+        crate::text::wrap_line_ansi_count(&line, 1, 0)
+    );
+}
+
+#[test]
+fn zero_width_only_lines_are_plain_and_unprofiled() {
+    // A line of only zero-width SGR/OSC8 pieces is plain by division, so the
+    // viewer never profiles it and its facet profile is absent. (Collected
+    // directly, such a line keeps a single leading zero-width facet, which is
+    // why it must never be read as an empty-rows line.)
+    for line in ["\x1b[31m\x1b[0m", "\x1b]8;;u\x1b\\\x1b]8;;\x1b\\"] {
+        let v = viewer(line, 80);
+        assert!(
+            v.plain_lines[0],
+            "a zero-width-only line is plain: {line:?}"
+        );
+        assert!(
+            v.facet_profile.is_none(),
+            "an all-plain document builds no facet profile: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn faceted_lines_are_profiled_and_cheap() {
+    let text = "plain line\n\tindented\tline\n中\tmix\nabc\tdef\nafter";
+    let v = viewer(text, 80);
+    assert!(
+        v.plain_lines[0] && v.plain_lines[4],
+        "plain lines stay plain"
+    );
+    assert!(
+        !v.plain_lines[1] && !v.plain_lines[2] && !v.plain_lines[3],
+        "tabbed and wide lines are not on the plain path"
+    );
+    let profile = v
+        .facet_profile
+        .as_ref()
+        .expect("complex lines activate the profile");
+    assert_eq!(
+        profile.line_facets(0),
+        None,
+        "a plain line has no facet range"
+    );
+    assert_eq!(
+        profile.line_facets(1),
+        Some(&facets_of("\tindented\tline")[..]),
+        "the stored facets must equal the collected profile"
+    );
+    assert!(profile.line_facets(2).is_some());
+    assert!(profile.line_facets(3).is_some());
+    assert_eq!(profile.line_facets(4), None);
+    assert!(v.all_cheap, "plain and faceted lines are all cheap");
+}
+
+#[test]
+fn faceted_layout_counts_match_the_measured_scan() {
+    let text = "a\tb\n\tabcdefgh\nplain\n\t\t\nxyz\t\n😀emoji\n中\t文\n";
+    for width in [1u16, 3, 8, 10, 40] {
+        let v = viewer(text, width);
+        let w = usize::from(width);
+        let measured: usize = text
+            .lines()
+            .map(|line| crate::text::wrap_line_ansi_count(line, w, 0))
+            .sum();
+        assert_eq!(v.display_len(), measured.max(1), "width {width}");
+    }
+}
+
+#[test]
+fn a_profiled_faceted_line_still_materializes_every_row() {
+    let line = "\tindent\t中\tsome\ttext";
+    let v = viewer(line, 7);
+    let built = crate::text::wrap_line_ansi(line, 7, 0);
+    assert_eq!(v.display_len(), built.len());
+    for (k, expected) in built.iter().enumerate() {
+        assert_eq!(
+            v.display_row(k).as_deref(),
+            Some(expected.as_str()),
+            "row {k} must materialize from the indexed count"
+        );
+    }
+}
+
+#[test]
+fn too_many_facets_leaves_the_line_on_the_measured_scan() {
+    // Alternating narrow and wide glyphs make every piece a distinct-width
+    // facet, so this line exceeds the per-line facet cap and must stay on the
+    // measured scan rather than growing the profile without bound.
+    let pairs = super::index::MAX_FACETS_PER_LINE + 5;
+    let mut line = String::new();
+    for _ in 0..pairs {
+        line.push('a');
+        line.push('中');
+    }
+    let v = viewer(&line, 12);
+    assert!(!v.plain_lines[0]);
+    assert!(
+        v.facet_profile.is_none(),
+        "an over-faceted line must not activate an unbounded profile"
+    );
+    assert!(!v.all_cheap);
+    assert_eq!(
+        v.display_len(),
+        crate::text::wrap_line_ansi_count(&line, 12, 0)
+    );
 }

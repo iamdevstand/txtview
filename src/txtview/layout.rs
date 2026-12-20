@@ -4,7 +4,7 @@
 use super::TxtView;
 use crate::components::HelpBar;
 use crate::components::scrollbar::ScrollGeometry;
-use crate::text::{WrappedLine, wrap_line_ansi_count};
+use crate::text::{WrappedLine, faceted_rows, wrap_line_ansi_count};
 
 /// A pass with at least this many lines always parallelizes. It walks every
 /// line and a plain line costs one division regardless of its length, so the
@@ -151,7 +151,8 @@ impl TxtView {
 
     /// The wrapped row count of source line `i`, saturated to `u32` so the
     /// layout index stays compact. Plain lines are one column per printable
-    /// byte, so their count is a division, every other line is measured.
+    /// byte, so their count is a division. Profiled lines count from their
+    /// facets. The rest are measured.
     fn row_count(&self, i: usize, geometry: LayoutGeometry) -> u32 {
         let line = self.line(i);
         let rows = if line.is_empty() {
@@ -165,6 +166,15 @@ impl TxtView {
                 None => line.len(),
             };
             width.div_ceil(geometry.avail).max(1)
+        } else if let Some(facets) = self
+            .facet_profile
+            .as_ref()
+            .and_then(|profile| profile.line_facets(i))
+        {
+            // A profiled line is counted from its stored runs: a division per
+            // run and a stop advance per tab, instead of re-measuring every
+            // grapheme on each width change.
+            faceted_rows(facets, geometry.avail, geometry.prefix_width)
         } else {
             wrap_line_ansi_count(line, geometry.avail, geometry.prefix_width)
         };
@@ -244,17 +254,17 @@ impl TxtView {
     /// because it walks every line and a complex document also crosses over
     /// once its bytes are enough to justify the grapheme scan.
     pub(super) fn layout_workers(&self, lines: usize) -> usize {
-        Self::workers_for(self.text.len(), lines, self.all_plain)
+        Self::workers_for(self.text.len(), lines, self.all_cheap)
     }
 
     /// The worker count for a document of `bytes` bytes and `lines` lines.
     /// Split out so the gating can be tested without allocating huge documents.
-    pub(super) fn workers_for(bytes: usize, lines: usize, all_plain: bool) -> usize {
+    pub(super) fn workers_for(bytes: usize, lines: usize, all_cheap: bool) -> usize {
         if lines < 2 {
             return 1;
         }
         let eligible =
-            lines >= PARALLEL_MIN_LINES || (!all_plain && bytes >= PARALLEL_MIN_BYTES_COMPLEX);
+            lines >= PARALLEL_MIN_LINES || (!all_cheap && bytes >= PARALLEL_MIN_BYTES_COMPLEX);
         if !eligible {
             return 1;
         }
@@ -265,10 +275,11 @@ impl TxtView {
     /// Index each source line's wrapped display rows as (first row, row count)
     /// pairs into `layout`, reusing its allocation. A plain line (printable
     /// ASCII, optionally interleaved with zero-width SGR/OSC8 escapes) is
-    /// counted by division (one column per printable byte). Every other line is
-    /// measured with [`wrap_line_ansi_count`] instead of building any row
-    /// strings. The counts are filled in parallel and then chained into
-    /// absolute display rows in one pass, so the running total is identical no
+    /// counted by division (one column per printable byte). A profiled line is
+    /// counted from its stored facets. Everything else is measured with
+    /// [`wrap_line_ansi_count`] instead of building any row strings. The counts
+    /// are filled in parallel and then chained into absolute display rows in one
+    /// pass, so the running total is identical no
     /// matter the worker count. Empty lines still account for one blank row,
     /// exactly as the pre-index display did.
     fn build_row_layout(&self, geometry: LayoutGeometry, layout: &mut Vec<LineLayout>) {
@@ -285,6 +296,12 @@ impl TxtView {
                 .as_ref()
                 .is_none_or(|widths| widths.len() == count),
             "plain_widths must hold one entry per line"
+        );
+        debug_assert!(
+            self.facet_profile
+                .as_ref()
+                .is_none_or(|profile| profile.boundaries.len() == count + 1),
+            "the facet profile must hold one boundary per line edge"
         );
         self.fill_rows(geometry, layout, self.layout_workers(count));
         chain_rows(layout);

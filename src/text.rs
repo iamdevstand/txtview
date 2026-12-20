@@ -10,6 +10,7 @@
 //! past the area it owns.
 
 pub(crate) mod ansi;
+pub(crate) mod facet;
 pub(crate) mod sgr;
 pub(crate) mod wrap;
 
@@ -18,7 +19,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use self::ansi::{Esc, display_width, escape_display, parse_escape};
 use self::wrap::cluster_width_at;
 
-pub(crate) use self::wrap::{WrappedLine, wrap_line_ansi, wrap_line_ansi_count};
+pub(crate) use self::facet::{Facet, faceted_rows};
+pub(crate) use self::wrap::{WrappedLine, collect_facets, wrap_line_ansi, wrap_line_ansi_count};
 
 /// Classify `line` for the O(1) division fast path used by the row-count index.
 ///

@@ -8,10 +8,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::ansi::{
     Esc, caret_notation, display_width, escape_display, escape_display_width, parse_escape,
 };
+use super::facet::{Facet, MAX_FACET_PIECES, TAB_FACET};
 use super::sgr::SgrState;
 
 /// Columns between tab stops.
-const TAB_WIDTH: usize = 8;
+pub(crate) const TAB_WIDTH: usize = 8;
 
 // Test-only count of `measure_piece` calls, so a test can prove a run of
 // printable ASCII is consumed in bulk instead of one measured piece per byte,
@@ -454,6 +455,135 @@ fn ascii_run_end(bytes: &[u8], i: usize, cap: usize) -> usize {
     } else {
         end
     }
+}
+
+/// Build the wrap-facet profile of `line` into `out` (appending, so the caller
+/// passes a cleared scratch buffer), keeping only the zero-width pieces that can
+/// force a wrap.
+///
+/// Each piece is measured with [`measure_piece`], the same function the
+/// builder uses, so the resulting facets wrap exactly like the built rows.
+/// Consecutive pieces of equal width collapse into one run, consecutive tabs
+/// collapse into one tab facet, and a zero after each over-wide piece folds into
+/// that run as a zero-tail marker. Returns `false` when the line needs more than
+/// `max_facets` entries or has a piece width that no `u32` fits. The caller can
+/// leave that one line on the measured scan instead of growing the profile
+/// without bound.
+pub(crate) fn collect_facets(line: &str, out: &mut Vec<Facet>, max_facets: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // A run of printable ASCII is one column per byte, so it folds into a
+        // single width-1 facet of `run` pieces without measuring each byte.
+        let end = ascii_run_end(bytes, i, bytes.len());
+        if end > i {
+            let count = match u32::try_from(end - i) {
+                Ok(count) => count,
+                Err(_) => return false,
+            };
+            if !push_facet(out, 1, count, false, max_facets) {
+                return false;
+            }
+            i = end;
+            continue;
+        }
+        let (_, width, is_tab, next, _) = measure_piece(line, bytes, i, 0, false);
+        i = next;
+        let facet_width = if is_tab {
+            TAB_FACET
+        } else if width == 0 {
+            // A zero-width piece (SGR, OSC8) sets the wrapper's row as started
+            // without adding columns, so it only forces a wrap when the row
+            // already overflows the width - which a leading piece (opening a
+            // row of its own) or a piece wider than the row can leave behind.
+            // A zero after one over-wide piece folds into that facet as a
+            // zero-tail marker, so a styled wide run stays one facet. Drop it
+            // everywhere else, where it can never change a wrap.
+            let forces_wrap = match out.last() {
+                None => true,
+                Some(last) => last.width != TAB_FACET && last.width >= 2,
+            };
+            if !forces_wrap {
+                continue;
+            }
+            if !out.is_empty() && mark_zero_tail(out) {
+                continue;
+            }
+            0
+        } else {
+            match u32::try_from(width) {
+                Ok(w) if w != TAB_FACET => w,
+                _ => return false,
+            }
+        };
+        if !push_facet(out, facet_width, 1, false, max_facets) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Append `count` pieces of `width` to the profile, merging them into the
+/// previous facet when they share a width and zero-tail marker. Returns `false`
+/// when the profile is full and the pieces would need a new facet.
+#[inline]
+fn push_facet(
+    out: &mut Vec<Facet>,
+    width: u32,
+    count: u32,
+    zero_tail: bool,
+    max_facets: usize,
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if count > MAX_FACET_PIECES {
+        return false;
+    }
+    if let Some(last) = out.last_mut() {
+        if last.width == width && last.has_zero_tail() == zero_tail {
+            if let Some(merged) = last.piece_count().checked_add(count) {
+                if merged <= MAX_FACET_PIECES {
+                    *last = last.with_piece_count(merged);
+                    return true;
+                }
+            }
+        }
+    }
+    if out.len() >= max_facets {
+        return false;
+    }
+    out.push(Facet::new(width, count, zero_tail));
+    true
+}
+
+fn mark_zero_tail(out: &mut Vec<Facet>) -> bool {
+    let Some(&last) = out.last() else {
+        return false;
+    };
+    if last.has_zero_tail() {
+        return true;
+    }
+    if last.width == TAB_FACET || last.width < 2 || last.piece_count() != 1 {
+        return false;
+    }
+    let marked = last.with_zero_tail();
+    if let Some(slot) = out.last_mut() {
+        *slot = marked;
+    }
+    if out.len() >= 2 {
+        let prev_index = out.len() - 2;
+        let prev = out[prev_index];
+        if prev.width == marked.width && prev.has_zero_tail() {
+            if let Some(count) = prev.piece_count().checked_add(marked.piece_count()) {
+                if count <= MAX_FACET_PIECES {
+                    out[prev_index] = prev.with_piece_count(count);
+                    out.pop();
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Visual width of a grapheme cluster. Emoji-presentation sequences carry the

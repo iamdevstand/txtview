@@ -12,7 +12,7 @@ use std::fmt;
 use crate::TxtViewConfig;
 
 use crossterm::terminal;
-use index::{index_lines, line_slice};
+use index::{FacetProfile, build_facet_profile, index_lines, line_slice};
 use layout::{LayoutGeometry, LineLayout};
 
 /// A terminal text viewer.
@@ -49,9 +49,15 @@ pub struct TxtView {
     /// byte length). `None` for a document whose plain lines are all pure ASCII,
     /// where `line(i).len()` is the width and no per-line widths are stored.
     plain_widths: Option<Vec<u32>>,
-    /// Whether every source line is on the division fast path. A single complex
-    /// line lowers the size at which row measurement switches to threads.
-    all_plain: bool,
+    /// Wrap-facet profiles for the non-plain lines, so a width change counts
+    /// such a line from its stored runs instead of re-segmenting every grapheme.
+    /// `None` when every line is plain, so an ordinary document allocates
+    /// nothing for it. See [`FacetProfile`].
+    facet_profile: Option<FacetProfile>,
+    /// Whether every source line is on a cheap row-count fast path: plain by
+    /// division or faceted from its stored runs. A single measured line lowers
+    /// the size at which row measurement switches to threads.
+    all_cheap: bool,
     /// The wrapped-row layout: each source line's first display row and row
     /// count. Only this index is kept, the display strings themselves are
     /// materialized on demand while a frame draws, so the whole re-wrapped
@@ -121,13 +127,20 @@ impl TxtView {
 
     fn from_text(text: String) -> Self {
         let index = index_lines(&text);
-        let all_plain = index.plain.iter().all(|&plain| plain);
+        let facet_profile = build_facet_profile(&text, &index.starts, &index.plain);
+        let all_cheap = index.plain.iter().enumerate().all(|(i, &plain)| {
+            plain
+                || facet_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.line_facets(i).is_some())
+        });
         let mut view = TxtView {
             text,
             line_starts: index.starts,
             plain_lines: index.plain,
             plain_widths: index.widths,
-            all_plain,
+            facet_profile,
+            all_cheap,
             row_layout: Vec::new(),
             offset: 0,
             max_offset: 0,
